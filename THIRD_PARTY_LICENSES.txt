@@ -1,0 +1,18 @@
+IMG2CUBE is licensed under GPL-3.0-or-later. See LICENSE.
+
+Each platform package redistributes one unmodified opencv-python-headless
+4.11.0.86 wheel from https://pypi.org/project/opencv-python-headless/4.11.0.86/.
+
+OpenCV: Apache License 2.0, copyright OpenCV contributors.
+Python package scripts: MIT, copyright Olli-Pekka Heinisuo.
+FFmpeg: LGPL 2.1, copyright FFmpeg developers.
+
+Complete license texts, copyright attributions, and notices for bundled
+components are distributed inside the wheel in
+opencv_python_headless-4.11.0.86.dist-info/LICENSE.txt and LICENSE-3RD-PARTY.txt.
+OpenCV build scripts and source revisions:
+https://github.com/opencv/opencv-python/tree/86
+https://github.com/opencv/opencv/tree/4.11.0
+FFmpeg source: https://ffmpeg.org/download.html
+
+Blender supplies NumPy and mathutils; neither is replaced or installed by this add-on.

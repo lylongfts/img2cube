@@ -1,9 +1,9 @@
 schema_version = "1.0.0"
 
 id = "img2cube"
-version = "1.0.6"
+version = "1.1.0"
 name = "img2cube"
-tagline = "Camera-match a photo from drawn lines, then drop 3D snap points"
+tagline = "Match a camera to photo edges and build measured surfaces"
 maintainer = "Long Live The Cube <lylongfts@users.noreply.github.com>"
 type = "add-on"
 
@@ -17,6 +17,20 @@ license = [
   "SPDX:GPL-3.0-or-later",
 ]
 
-# No bundled wheels: the solver uses only numpy + mathutils, both shipped with
-# Blender. This keeps the extension easy to review on extensions.blender.org.
+copyright = [
+  "2026 Long Live The Cube",
+  "2025 OpenCV contributors (Apache-2.0)",
+  "2025 Olli-Pekka Heinisuo (MIT)",
+  "2025 FFmpeg developers (LGPL-2.1)",
+]
+platforms = ["windows-x64", "linux-x64", "macos-arm64", "macos-x64"]
+wheels = [
+  "./wheels/opencv_python_headless-4.11.0.86-cp37-abi3-win_amd64.whl",
+  "./wheels/opencv_python_headless-4.11.0.86-cp37-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+  "./wheels/opencv_python_headless-4.11.0.86-cp37-abi3-macosx_13_0_arm64.whl",
+  "./wheels/opencv_python_headless-4.11.0.86-cp37-abi3-macosx_13_0_x86_64.whl",
+]
+
+[build]
+paths_exclude_pattern = ["__pycache__/", "/.git/", "/.gitignore", "/*.zip", "/tools/", "/tests/", "/dist/"]
 

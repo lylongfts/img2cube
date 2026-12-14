@@ -1,365 +1,614 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
+"""Perspective calibration and reconstruction, independent of Blender.
+
+Image pixels start at the top left. The camera looks along +Z, with +Y down.
+R maps Blender world vectors into that camera frame. Depth means optical Z,
+not distance along a unit ray.
 """
-img2cube core solver.
 
-Pure-numpy camera calibration from vanishing points. No bpy import here on
-purpose: this module can be unit-tested outside Blender, and Blender ships
-numpy so it works unchanged inside the extension.
-
-Pipeline:
-    1. Each axis = a group of image-space line segments that are PARALLEL in
-       reality. Their vanishing point is the least-squares common intersection.
-    2. From 2 or 3 mutually-orthogonal vanishing points we recover the camera
-       intrinsics (focal length, principal point) and the rotation.
-    3. A single known real-world length on one drawn segment fixes the scale,
-       which lets us place the camera at a metric distance.
-
-Coordinate convention used INSIDE this module ("vision" frame):
-    - image pixels: x right, y DOWN, origin top-left.
-    - camera looks along +Z, x right, y down (OpenCV-style).
-The Blender conversion (Y/Z swap, -Z view direction, y-flip) lives in the
-extension layer, not here, so the math stays clean and self-consistent.
-"""
+from dataclasses import dataclass, replace
+from itertools import combinations, product
+from math import exp, hypot, log
 
 import numpy as np
 
+from .picking import intersection, project
+
 EPS = 1e-9
+_INLIER_PX = 3.0
 
 
-# --------------------------------------------------------------------------- #
-# Lines and vanishing points
-# --------------------------------------------------------------------------- #
-def line_through(p1, p2):
-    """Homogeneous line [a, b, c] through two 2D image points (a*x+b*y+c=0)."""
-    p1h = np.array([p1[0], p1[1], 1.0])
-    p2h = np.array([p2[0], p2[1], 1.0])
-    return np.cross(p1h, p2h)
+@dataclass
+class Camera:
+    pp: np.ndarray
+    f: float
+    R: np.ndarray
+    n_vps: int
+    residual: float
+    errors: tuple = ()
+    outliers: tuple = ()
+
+    def ray(self, pixel):
+        x, y = (pixel - self.pp) / self.f
+        return np.array((x, y, 1.0))
+
+
+def _guides(points):
+    # Half-length normals: dotting with a predicted unit image direction
+    # gives signed endpoint error, i.e. half the length times sin(angle).
+    delta = points[:, 1] - points[:, 0]
+    return points.mean(axis=1), np.column_stack((-delta[:, 1], delta[:, 0])) * 0.5
+
+
+def _vp_candidates(mid, normals):
+    """Robust homogeneous VPs in centred, image-size-normalised coordinates."""
+    count = len(mid)
+    if count < 2:
+        return []
+    rows = np.column_stack((normals, -np.sum(normals * mid, axis=1)))
+    # Use exact minimal pairs for small sets. Bound work on large scans and
+    # keep repeated solves (including after undo) deterministic.
+    if count <= 16:
+        i, j = np.triu_indices(count, 1)
+    else:
+        i, j = np.random.default_rng(0).integers(count, size=(2, 128))
+    candidates = np.cross(rows[i], rows[j])
+    strength = np.linalg.norm(candidates, axis=1)
+    distinct = strength > 1e-5 * np.linalg.norm(rows[i], axis=1) * np.linalg.norm(rows[j], axis=1)
+    if not distinct.any():
+        return []
+    candidates = candidates[distinct] / strength[distinct, None]
+    dist = np.linalg.norm(candidates[:, None, :2] - candidates[:, None, 2:] * mid, axis=2)
+    error = np.abs(candidates @ rows.T) / np.maximum(dist, EPS)
+    error[dist < EPS] = np.inf
+    cost = np.sum(np.minimum(error / _INLIER_PX, 1.0) ** 2, axis=1)
+
+    # Three guides with one mistake can vote equally for three different
+    # intersections. Keep alternatives for the joint orthogonality test.
+    result = []
+    supports = set()
+    for idx in np.argsort(cost):
+        keep = error[idx] <= _INLIER_PX
+        key = keep.tobytes()
+        if key in supports or keep.sum() < 2:
+            continue
+        supports.add(key)
+        v = candidates[idx]
+        if keep.sum() > 2:
+            # Divide by the VP-to-midpoint distance to fit angles rather
+            # than algebraic distance to a potentially very remote point.
+            for _ in range(3):
+                d = np.linalg.norm(v[:2] - mid[keep] * v[2], axis=1)
+                v = np.linalg.svd(rows[keep] / np.maximum(d[:, None], EPS),
+                                  full_matrices=False)[2][-1]
+        # Do not infer a principal point from a direction whose convergence
+        # is indistinguishable from parallel within the measured scatter.
+        if abs(v[2]) < 0.1:
+            parallel = np.linalg.svd(normals[keep], full_matrices=False)[2][-1]
+            spread = np.mean(np.abs(normals[keep] @ parallel))
+            scatter = np.mean(np.abs(rows[keep] @ v))
+            if spread < max(0.05, 2 * scatter):
+                v = np.array((*parallel, 0.0))
+        result.append(v)
+        if len(result) == 3 or keep.all():
+            break
+    return result
 
 
 def vanishing_point(segments):
-    """
-    Least-squares vanishing point for a set of segments that are parallel in
-    reality. `segments` is a list of ((x1,y1),(x2,y2)).
-
-    Returns a homogeneous 3-vector. If the third component is ~0 the lines are
-    (near-)parallel in the image and the VP is at infinity; callers should use
-    `vp_is_finite` / `vp_to_xy` to handle that.
-    """
+    """Best finite intersection in image pixels; None for parallel guides."""
     if len(segments) < 2:
-        raise ValueError("Need at least 2 segments to define a vanishing point.")
-
-    rows = []
-    for (a, b) in segments:
-        l = line_through(a, b)
-        n = np.linalg.norm(l[:2])  # normalise by the (a,b) part for conditioning
-        if n < EPS:
-            continue
-        rows.append(l / n)
-    A = np.asarray(rows, dtype=float)
-
-    # VP v minimises ||A v||  ->  smallest right singular vector.
-    _, _, Vt = np.linalg.svd(A)
-    v = Vt[-1]
-    # Fix a stable sign so downstream direction signs are reproducible.
-    if v[2] < 0:
-        v = -v
-    return v
-
-
-def vp_is_finite(v, tol=1e-6):
-    return abs(v[2]) > tol * max(1.0, np.linalg.norm(v[:2]))
-
-
-def vp_to_xy(v):
-    """Homogeneous VP -> Euclidean image point. Assumes finite (check first)."""
-    return np.array([v[0] / v[2], v[1] / v[2]])
-
-
-# --------------------------------------------------------------------------- #
-# Camera intrinsics from vanishing points
-# --------------------------------------------------------------------------- #
-def orthocenter(a, b, c):
-    """Orthocenter of the triangle (a, b, c) — the principal point for 3 VPs."""
-    a, b, c = np.asarray(a), np.asarray(b), np.asarray(c)
-    bc, ca = c - b, a - c
-    # altitude from A: (P-A)·BC = 0 ; altitude from B: (P-B)·CA = 0
-    M = np.array([bc, ca])
-    rhs = np.array([bc @ a, ca @ b])
-    return np.linalg.solve(M, rhs)
-
-
-def focal_from_pair(v1, v2, pp):
-    """f from two orthogonal finite VPs and a known principal point pp."""
-    d = -np.dot(np.asarray(v1) - pp, np.asarray(v2) - pp)
-    if d <= 0:
-        return None  # geometry inconsistent (VPs not on opposite sides)
-    return float(np.sqrt(d))
+        return None
+    points = np.asarray(segments, dtype=float)
+    mid, normals = _guides(points)
+    centre = mid.mean(axis=0)
+    scale = max(float(np.max(np.abs(points - centre))), 1.0)
+    candidates = _vp_candidates((mid - centre) / scale, normals)
+    if not candidates or abs(candidates[0][2]) < EPS:
+        return None
+    v = candidates[0]
+    return centre + scale * v[:2] / v[2]
 
 
 def solve_intrinsics(vps, image_wh):
-    """
-    vps: list of 2 or 3 Euclidean vanishing points (finite ones).
-    image_wh: (width, height) in pixels, used for the default principal point.
-
-    Returns dict {pp, f, n_vps}. Raises if geometry is degenerate.
-
-    - 3 VPs: principal point = orthocenter of the VP triangle (no assumption).
-    - 2 VPs: principal point assumed at image centre (valid for un-cropped,
-             non-shifted shots), f from the orthogonality of the pair.
-    """
-    w, h = image_wh
-    centre = np.array([w / 2.0, h / 2.0])
-
-    if len(vps) >= 3:
-        v1, v2, v3 = (np.asarray(v) for v in vps[:3])
-        pp = orthocenter(v1, v2, v3)
-        fs = [focal_from_pair(a, b, pp)
-              for a, b in ((v1, v2), (v1, v3), (v2, v3))]
-        fs = [f for f in fs if f]
-        if not fs:
-            raise ValueError("Could not recover a positive focal length from 3 VPs.")
-        return {"pp": pp, "f": float(np.mean(fs)), "n_vps": 3}
-
-    if len(vps) == 2:
-        v1, v2 = np.asarray(vps[0]), np.asarray(vps[1])
-        pp = centre
-        f = focal_from_pair(v1, v2, pp)
-        if f is None:
-            raise ValueError("2-VP solve failed: VPs inconsistent with a centred "
-                             "principal point (image may be cropped off-centre).")
-        return {"pp": pp, "f": f, "n_vps": 2}
-
-    raise ValueError("solve_intrinsics needs at least 2 finite vanishing points.")
-
-
-# --------------------------------------------------------------------------- #
-# Rotation from vanishing points
-# --------------------------------------------------------------------------- #
-def _axis_dir(vp, pp, f):
-    """Unit camera-space direction for a finite VP."""
-    d = np.array([vp[0] - pp[0], vp[1] - pp[1], f])
-    return d / np.linalg.norm(d)
-
-
-def solve_rotation(vps, pp, f, axis_order=("x", "y", "z")):
-    """
-    Build the world->camera rotation from the VP directions.
-
-    With 3 VPs we use all three directions (re-orthonormalised). With 2 VPs the
-    third axis is the cross product. Sign of each axis is chosen so the basis is
-    right-handed and the camera looks toward +Z (positive scene depth).
-
-    Returns a 3x3 numpy array R whose COLUMNS are the world X/Y/Z axes expressed
-    in the camera frame (i.e. R = R_camera_from_world).
-    """
-    dirs = [_axis_dir(np.asarray(v), pp, f) for v in vps]
-
-    if len(dirs) >= 3:
-        x, y, z = dirs[0], dirs[1], dirs[2]
-        # Re-orthonormalise (Gram-Schmidt) to absorb small inconsistencies.
-        x = x / np.linalg.norm(x)
-        y = y - (y @ x) * x
-        y = y / np.linalg.norm(y)
-        z = np.cross(x, y)
+    """Principal point: VP triangle orthocentre, or image centre for two VPs."""
+    a, b = vps[:2]
+    if len(vps) == 3:
+        c = vps[2]
+        bc, ca = c - b, a - c
+        try:
+            pp = np.linalg.solve([bc, ca], [bc @ a, ca @ b])
+        except np.linalg.LinAlgError as exc:
+            raise ValueError("Collinear vanishing points. Check the axis labels.") from exc
     else:
-        x, y = dirs[0], dirs[1]
-        y = y - (y @ x) * x
-        y = y / np.linalg.norm(y)
-        z = np.cross(x, y)
+        pp = np.array(image_wh, dtype=float) / 2.0
+    f2 = -(a - pp) @ (b - pp)
+    if not np.isfinite(f2) or f2 <= EPS:
+        raise ValueError("Inconsistent vanishing points. Check the axes and image crop.")
+    return pp, float(np.sqrt(f2))
 
-    R = np.column_stack([x, y, z])
 
-    # Enforce right-handedness.
-    if np.linalg.det(R) < 0:
-        R[:, 2] = -R[:, 2]
-
+def _oriented(R):
+    # A VP specifies a direction up to sign. Preserve handedness, +Z up
+    # and +X right regardless of stroke direction or the pair of axes used.
+    if R[1, 2] > 0:
+        R[:, 1:] *= -1
+    if R[0, 0] < 0:
+        R[:, :2] *= -1
     return R
 
 
-# --------------------------------------------------------------------------- #
-# Scale and camera placement
-# --------------------------------------------------------------------------- #
-def backproject_ray(px_pt, pp, f):
-    """Unit ray (camera frame) through an image pixel."""
-    d = np.array([px_pt[0] - pp[0], px_pt[1] - pp[1], f])
-    return d / np.linalg.norm(d)
+def solve_rotation(vps, pp, f, axes):
+    """Orthonormalise labelled directions, including VPs at infinity."""
+    i, j = axes[:2]
+    k = 3 - i - j
+    R = np.empty((3, 3))
+    for axis, vp in zip((i, j), vps):
+        w = vp[2] if len(vp) == 3 else 1.0
+        d = np.array((*((vp[:2] - w * pp) / f), w))
+        if axis == j:
+            d -= R[:, i] * (d @ R[:, i])
+        norm = np.linalg.norm(d)
+        if norm < EPS:
+            raise ValueError("The labelled axes give the same vanishing point.")
+        R[:, axis] = d / norm
+    R[:, k] = np.cross(R[:, (k + 1) % 3], R[:, (k + 2) % 3])
+    return _oriented(R)
 
 
-def solve_scale(seg_px, known_length, axis_world_dir, pp, f):
-    """
-    Recover metric scale from one segment whose real length is known.
+def _residuals(camera, guides, jacobian=False):
+    """Signed optical error and derivative in a local camera coordinate chart."""
+    mid, normals, axes = guides
+    u = camera.R.T[axes]
+    offset = camera.pp - mid
+    d = camera.f * u[:, :2] + offset * u[:, 2:]
+    length = np.linalg.norm(d, axis=1)
+    unit = d / np.maximum(length[:, None], EPS)
+    error = np.sum(normals * unit, axis=1)
+    error[length < EPS] = np.linalg.norm(normals[length < EPS], axis=1)
+    if not jacobian:
+        return error
 
-    seg_px: ((x1,y1),(x2,y2)) endpoints of the measured segment in pixels.
-    known_length: real length of that segment (e.g. metres).
-    axis_world_dir: the world-axis unit vector the segment runs along, expressed
-                    in the camera frame (a column of R).
-
-    The two endpoints lie on rays r1, r2 from the camera. The segment lies along
-    a known direction `u`, so endpoint depths satisfy
-        t1*r1 - t2*r2 = L * u            (vector eq, 3 rows, 2 unknowns t1,t2)
-    solved in least squares; the segment's apparent length then maps to `L`,
-    giving the world unit -> metre factor. Returns metres-per-world-unit, here
-    normalised so that 1 world unit == known_length over that segment, i.e. we
-    return the camera distance scale used to place the camera.
-    """
-    r1 = backproject_ray(seg_px[0], pp, f)
-    r2 = backproject_ray(seg_px[1], pp, f)
-    u = np.asarray(axis_world_dir, dtype=float)
-    u = u / np.linalg.norm(u)
-
-    # t1*r1 - t2*r2 = L*u  ->  [r1, -r2] [t1; t2] = L*u
-    A = np.column_stack([r1, -r2])
-    sol, *_ = np.linalg.lstsq(A, known_length * u, rcond=None)
-    t1, t2 = sol
-    return {"t1": float(t1), "t2": float(t2),
-            "endpoint1_cam": r1 * t1, "endpoint2_cam": r2 * t2}
+    g = (normals - error[:, None] * unit) / np.maximum(length[:, None], EPS)
+    grad_u = np.column_stack((camera.f * g, np.sum(g * offset, axis=1)))
+    # d u = rotation_step x u. Intrinsic steps are log(f), dpp / f.
+    return error, np.column_stack((np.cross(u, grad_u),
+                                   camera.f * np.sum(g * u[:, :2], axis=1),
+                                   camera.f * u[:, 2:] * g))
 
 
-# --------------------------------------------------------------------------- #
-# Intersections
-# --------------------------------------------------------------------------- #
-def segment_intersection(seg_a, seg_b):
-    """
-    Intersection of the infinite lines through two segments, in image pixels.
-    Returns (x, y) or None if parallel.
-    """
-    la = line_through(*seg_a)
-    lb = line_through(*seg_b)
-    p = np.cross(la, lb)
-    if abs(p[2]) < EPS:
-        return None
-    return np.array([p[0] / p[2], p[1] / p[2]])
+def _step(camera, step):
+    x, y, z = step[:3] * 0.5
+    skew = np.array(((0, -z, y), (z, 0, -x), (-y, x, 0)))
+    # Cayley update stays on SO(3), including at zero rotation.
+    rotation = np.linalg.solve(np.eye(3) - skew, np.eye(3) + skew)
+    return replace(camera, R=rotation @ camera.R, f=camera.f * exp(step[3]),
+                   pp=camera.pp + camera.f * step[4:])
 
 
-# --------------------------------------------------------------------------- #
-# 3D reasoning: rays, planes built from co-planar segments, line-plane meets
-# --------------------------------------------------------------------------- #
-def ray_through_pixel(px, py, pp, f):
-    """Unit camera-space ray (vision frame) through an image pixel."""
-    d = np.array([px - pp[0], py - pp[1], f], dtype=float)
-    return d / np.linalg.norm(d)
+def _polish(camera, guides, columns, dimensions=None):
+    """Damped Gauss-Newton with a Cauchy loss in image pixels."""
+    def cost(errors):
+        return np.log1p((errors / _INLIER_PX) ** 2).sum()
+
+    damping = 1e-3
+    for _ in range(24):
+        errors, J = _residuals(camera, guides, True)
+        J = J[:, columns]
+        if dimensions is not None:
+            ratios = dimensions(camera)
+            if ratios is None:
+                break
+            # Optical derivatives are analytic; only the graph solve needs
+            # numerical differentiation. Keep the same contacts throughout.
+            extra = np.empty((len(ratios), len(columns)))
+            for col, axis in enumerate(columns):
+                step = np.zeros(6)
+                step[axis] = 1e-6
+                trial = dimensions(_step(camera, step))
+                if trial is None:
+                    return camera
+                extra[:, col] = (trial - ratios) / step[axis]
+            J = np.vstack((J, extra))
+            errors = np.concatenate((errors, ratios))
+        start = cost(errors)
+        if start < 1e-18:
+            break
+        weighted = J.T / (1 + (errors / _INLIER_PX) ** 2)
+        H = weighted @ J
+        gradient = weighted @ errors
+        diagonal = np.diag(np.maximum(H.diagonal(), EPS))
+        for _ in range(10):
+            step = np.zeros(6)
+            step[columns] = np.linalg.solve(H + damping * diagonal, -gradient)
+            if np.linalg.norm(step) < 1e-10:
+                return camera
+            if abs(step[3]) < 1:
+                candidate = _step(camera, step)
+                ratios = dimensions(candidate) if dimensions is not None else ()
+                if ratios is not None and cost(_residuals(candidate, guides)) + cost(np.asarray(ratios)) < start:
+                    camera = candidate
+                    damping = max(damping / 3, 1e-10)
+                    break
+            damping *= 10
+        else:
+            break
+    return camera
 
 
-def solve_segment_depths(seg, axis_dir_cam, pp, f):
-    """
-    Given an image segment and the segment's known real-world direction in
-    camera frame, recover the two endpoints' depths along their camera rays
-    up to overall scale, then normalise so the segment has 3D length 1.
-
-    Math:
-        endpoint_1_3D = t1 * r1
-        endpoint_2_3D = t2 * r2
-        endpoint_2_3D - endpoint_1_3D = L * d_axis
-        => [-r1, r2, -d_axis] @ [t1; t2; L] = 0    (homogeneous 3x3 system)
-    The system is rank-2 because, for a true projection of a segment parallel
-    to d_axis, the vector d_axis lies in the plane spanned by r1, r2. The
-    1-D null space gives (t1, t2, L) up to scale; we fix L=1.
-
-    Returns dict {t1, t2, P1, P2} (depths and 3D endpoints in cam frame), or
-    None if degenerate.
-    """
-    r1 = ray_through_pixel(seg[0][0], seg[0][1], pp, f)
-    r2 = ray_through_pixel(seg[1][0], seg[1][1], pp, f)
-    d = np.asarray(axis_dir_cam, dtype=float)
-    d = d / np.linalg.norm(d)
-
-    M = np.column_stack([-r1, r2, -d])
-    _, s, Vt = np.linalg.svd(M)
-    sol = Vt[-1]
-    t1, t2, L = sol
-    # The SVD picks one of the two sign branches arbitrarily. The physical
-    # constraint is that both endpoints are IN FRONT of the camera, i.e. t1>0
-    # and t2>0. If they're negative, flip the whole null vector. L's sign just
-    # tells us which way the user drew the segment (reverse order) — we use
-    # |L| since the geometric line is the same either way.
-    if t1 < 0 and t2 < 0:
-        t1, t2, L = -t1, -t2, -L
-    if t1 <= 0 or t2 <= 0:
-        return None     # endpoints behind camera -> bad data
-    L = abs(L)
-    if L < 1e-9:
-        return None
-
-    t1, t2 = t1 / L, t2 / L
-    return {"t1": float(t1), "t2": float(t2),
-            "P1": t1 * r1, "P2": t2 * r2}
+def _columns(focal_locked, fixed_pp):
+    columns = [0, 1, 2]
+    if not focal_locked:
+        columns.append(3)
+    if not fixed_pp:
+        columns.extend((4, 5))
+    return columns
 
 
-def plane_from_two_image_segments(seg_a, seg_b, axis_dir_cam, pp, f,
-                                  scale_factor=1.0):
-    """
-    Build the 3D wall plane (in camera frame) containing two image segments
-    that are parallel-in-reality and lie on the same physical wall.
-
-    Algorithm:
-        1. For each segment, recover its 3D endpoints up to overall scale via
-           solve_segment_depths (the known axis direction makes this solvable).
-           Both segments are normalised to 3D length 1; this implicitly assumes
-           the two segments have similar real-world lengths, which holds for
-           typical "top and bottom of a wall" edges.
-        2. Wall contains both 3D segments, both parallel to d_axis. Its normal
-           is perpendicular to d_axis AND to the vector between the two
-           segments' midpoints.
-        3. scale_factor multiplies the wall position (depth) and lets the user
-           tie this wall's units to a known real-world length via Set Scale.
-
-    Returns dict {n, p0, depth} or None if degenerate.
-    """
-    sol_a = solve_segment_depths(seg_a, axis_dir_cam, pp, f)
-    sol_b = solve_segment_depths(seg_b, axis_dir_cam, pp, f)
-    if sol_a is None or sol_b is None:
-        return None
-
-    Pa = (sol_a["P1"] + sol_a["P2"]) / 2.0 * scale_factor
-    Pb = (sol_b["P1"] + sol_b["P2"]) / 2.0 * scale_factor
-    connector = Pb - Pa
-    if np.linalg.norm(connector) < EPS:
-        return None
-
-    d = np.asarray(axis_dir_cam, dtype=float)
-    d = d / np.linalg.norm(d)
-
-    n = np.cross(d, connector)
-    nrm = np.linalg.norm(n)
-    if nrm < EPS:
-        return None
-    n = n / nrm
-
-    return {"n": n, "p0": Pa,
-            "depth": float((sol_a["t1"] + sol_a["t2"]) / 2.0 * scale_factor)}
+def _finish(camera, guides, columns, optimize, dimensions=None):
+    errors = np.abs(_residuals(camera, guides))
+    # Median |error| = 0.6745 sigma for centred normal endpoint noise.
+    cutoff = max(_INLIER_PX, min(10.0, 6 * np.median(errors)))
+    keep = errors <= cutoff
+    if optimize and (not keep.all() or dimensions is not None):
+        camera = _polish(camera, tuple(g[keep] for g in guides), columns, dimensions)
+    errors, J = _residuals(camera, guides, True)
+    errors = np.abs(errors)
+    keep = errors <= cutoff
+    support = np.bincount(guides[2][keep], minlength=3)
+    if (support >= 2).sum() < 2 or keep.sum() < len(columns):
+        raise ValueError("Too few consistent guides. Draw two separated lines per axis.")
+    s = np.linalg.svd(J[keep][:, columns], compute_uv=False)
+    if s[-1] < 1e-6 * s[0] or s[0] < EPS:
+        raise ValueError("Unstable perspective. Spread the guides apart or lock the lens.")
+    return replace(camera, R=_oriented(camera.R.copy()), residual=float(errors[keep].mean()),
+                   errors=tuple(map(float, errors)), outliers=tuple(map(bool, ~keep)))
 
 
-def line_plane_intersection(ray_origin, ray_dir, plane):
-    """
-    Intersect a parametric ray (origin + t*dir, t>0) with a plane dict {n,p0}.
-    Returns the 3D point in the same frame, or None if (near-)parallel/behind.
-    """
-    n = plane["n"]
-    p0 = plane["p0"]
-    denom = float(np.dot(ray_dir, n))
-    if abs(denom) < 1e-9:
-        return None
-    t = float(np.dot(p0 - ray_origin, n) / denom)
-    if t <= 1e-6:
-        return None
-    return ray_origin + t * ray_dir
+def _line_data(lines):
+    points = np.asarray([line[:2] for line in lines], dtype=float)
+    axes = np.array([line[2] for line in lines], dtype=int)
+    if not len(lines) or not np.isfinite(points).all() or (axes < 0).any() or (axes > 2).any():
+        raise ValueError("Draw image guides labelled X, Y or Z before solving.")
+    mid, normals = _guides(points)
+    if (np.linalg.norm(normals, axis=1) < EPS).any():
+        raise ValueError("A guide has zero length. Redraw it before solving.")
+    return mid, normals, axes
 
 
-def vp_residual_px(segments, vp_xy):
-    """
-    Mean perpendicular distance (in pixels) from each segment's infinite line
-    to the vanishing point. Smaller = the user's parallel lines really do meet
-    at this VP. Used as a confidence metric in the UI.
-    """
-    if len(segments) == 0:
-        return 0.0
-    dists = []
-    for (a, b) in segments:
-        l = line_through(a, b)
-        n = np.linalg.norm(l[:2])
-        if n < EPS:
+def calibrate(lines, image_wh, *, focal_px=None, centered=False, optimize=True):
+    """Fit labelled Manhattan directions, then minimise joint optical error."""
+    centre = np.asarray(image_wh, dtype=float) / 2
+    if not np.isfinite(centre).all() or centre.min() <= 0:
+        raise ValueError("Use an image with a positive width and height.")
+    if focal_px is not None and (not np.isfinite(focal_px) or focal_px <= 0):
+        raise ValueError("The focal length must be positive.")
+    guides = _line_data(lines)
+    mid, normals, axes = guides
+    scale = max(image_wh)
+    groups = {}
+    for axis in range(3):
+        ids = axes == axis
+        vps = _vp_candidates((mid[ids] - centre) / scale, normals[ids])
+        if vps:
+            groups[axis] = [np.array((*(centre * v[2] + scale * v[:2]), v[2])) for v in vps]
+    if len(groups) < 2:
+        raise ValueError("Need two axes with distinct, separated lines on each.")
+
+    best, best_cost = None, np.inf
+    converged = False
+    for choice in product(*groups.values()):
+        vps = dict(zip(groups, choice))
+        finite = [axis for axis, v in vps.items() if abs(v[2]) > EPS]
+        if len(finite) < 2 and focal_px is None:
             continue
-        # signed distance from vp to the line
-        d = abs(l[0] * vp_xy[0] + l[1] * vp_xy[1] + l[2]) / n
-        dists.append(d)
-    return float(np.mean(dists)) if dists else 0.0
+        converged = True
+        free_pp = len(finite) == 3 and not centered
+        if free_pp:
+            try:
+                pp, f = solve_intrinsics([vps[i][:2] / vps[i][2] for i in finite], image_wh)
+            except ValueError:
+                continue
+        else:
+            pp = centre
+        # A free orthocentre already makes all three directions orthogonal.
+        # Otherwise test pairs against *all* guides before nonlinear fitting.
+        pairs = [finite[:2]] if free_pp and focal_px is None else combinations(
+            vps if focal_px is not None else finite, 2)
+        for pair in pairs:
+            points = [vps[i] for i in pair]
+            try:
+                if focal_px is not None:
+                    f = float(focal_px)
+                elif not free_pp:
+                    _, f = solve_intrinsics([v[:2] / v[2] for v in points], image_wh)
+                R = solve_rotation(points, pp, f, pair)
+            except ValueError:
+                continue
+            cam = Camera(pp, f, R, len(finite), 0.0)
+            errors = _residuals(cam, guides)
+            # Prefer less shift only to break otherwise ambiguous pair votes.
+            score = np.sum(np.minimum((errors / _INLIER_PX) ** 2, 1.0))
+            score += 1e-4 * np.sum(((pp - centre) / scale) ** 2)
+            if score < best_cost:
+                best, best_cost = cam, score
+    if not converged:
+        raise ValueError("Need two converging axes to determine focal length, or enter a known lens.")
+    if best is None:
+        raise ValueError("Inconsistent vanishing points. Check axis labels and the photo crop.")
+    columns = _columns(focal_px is not None, centered or best.n_vps < 3)
+    if optimize:
+        best = _polish(best, guides, columns)
+    return _finish(best, guides, columns, optimize)
+
+
+def _contact(first, second):
+    """A shared endpoint or T, never just a crossing in the photo.
+
+    New lines magnetise while drawing. Allow one source pixel for rounding and
+    older hand-drawn junctions, independent of zoom and image resolution.
+    """
+    params = intersection(first, second)
+    if params is not None:
+        a, b = params
+        da = min(a, 1 - a) * hypot(first[1][0] - first[0][0], first[1][1] - first[0][1])
+        db = min(b, 1 - b) * hypot(second[1][0] - second[0][0], second[1][1] - second[0][1])
+        if -1.0 <= min(da, db) <= 1.0:
+            return params
+    # Collinear continuations have no unique intersection. Do not connect
+    # neighbouring parallel lines merely because the lines are close.
+    for i, p in enumerate(first[:2]):
+        for j, q in enumerate(second[:2]):
+            if hypot(p[0] - q[0], p[1] - q[1]) < 1e-3:
+                return i, j
+    return None
+
+
+def _interpolate(values, t):
+    return values[0] + t * (values[1] - values[0])
+
+
+@dataclass
+class Reconstruction:
+    camera: Camera
+    lines: tuple
+    inverse_z: np.ndarray
+    lengths: np.ndarray
+    metric: np.ndarray
+    origin: object
+    centre: np.ndarray | None = None
+    components: np.ndarray | None = None
+
+    def point(self, index, pixel):
+        """Perspective-correct position on a segment or its forward extension."""
+        t, _ = project(pixel, self.lines[index])
+        q = self.inverse_z[index]
+        inv = _interpolate(q, t)
+        if inv <= EPS * max(q):  # at or beyond the VP, or no scale for this line
+            return None
+        return self.camera.ray(pixel) / inv
+
+    def world_point(self, index, pixel):
+        if self.origin is None or self.metric[index] != self.metric[self.origin.index]:
+            return None
+        p = self.point(index, pixel)
+        if p is None:
+            return None
+        return self.camera.R.T @ p + self.centre
+
+
+def _relative_scales(graph, start, seen):
+    """Propagate log scale ratios. Fit all constraints together on closed loops."""
+    relative = {start: 0.0}
+    queue = [start]
+    edges = []
+    contacts = []
+    for i in queue:
+        for j, delta, contact in graph[i]:
+            if i < j:
+                edges.append((i, j, delta))
+                contacts.append(contact)
+            if j not in relative:
+                relative[j] = relative[i] + delta
+                queue.append(j)
+    seen.update(queue)
+    if len(edges) >= len(queue):
+        # Fix the first scale to 1; only ratios are observable from a photo.
+        col = {i: k for k, i in enumerate(queue)}
+        A = np.zeros((len(edges), len(queue)))
+        b = np.empty(len(edges))
+        for row, (i, j, delta) in enumerate(edges):
+            A[row, col[i]], A[row, col[j]], b[row] = -1, 1, delta
+        x = np.linalg.lstsq(A[:, 1:], b, rcond=None)[0]
+        relative.update(zip(queue[1:], x))
+    return relative, contacts
+
+
+def _close_cycles(inv, ids, contacts):
+    """Close noisy loops exactly without moving a click off its camera ray.
+
+    The graph fit gives a good nominal inverse depth at each endpoint. A
+    junction is a linear equality in those depths, even at a T or on extended
+    guides. Find the smallest fractional endpoint changes satisfying *all*
+    junctions, rather than leaving two depths for the same physical corner.
+    """
+    if len(contacts) < len(ids):
+        return
+    col = {line: i for i, line in enumerate(ids)}
+    rows = np.zeros((len(contacts), 2 * len(ids)))
+    for row, (i, j, a, b) in zip(rows, contacts):
+        u, v = col[i], col[j]
+        row[2*u:2*u+2] = (1 - a, a) * inv[u]
+        row[2*v:2*v+2] = (b - 1, -b) * inv[v]
+    mismatch = rows.sum(axis=1)
+    if np.max(np.abs(mismatch)) > 1e-12 * inv.max():
+        correction = np.linalg.lstsq(rows, -mismatch, rcond=None)[0]
+        inv *= 1 + correction.reshape(-1, 2)
+        if inv.min() <= 0:
+            raise ValueError("Conflicting depth loop. Check the junctions and axes.")
+
+
+def _contacts(lines):
+    contacts = []
+    for i, first in enumerate(lines):
+        for j in range(i):
+            contact = _contact(first, lines[j])
+            if contact is not None:
+                contacts.append((i, j, *contact))
+    return contacts
+
+
+def reconstruct(lines, known, camera, origin=None, *, master=-1, origin_depth=None, optimize=True):
+    """Recover connected depths; a locked optical depth takes priority over a master."""
+    if origin_depth is not None and (origin is None or not np.isfinite(origin_depth) or origin_depth <= 0):
+        raise ValueError("A locked scale needs an origin and a positive optical depth.")
+    return _reconstruct(lines, np.asarray(known, dtype=float), camera, origin, _contacts(lines),
+                        master, origin_depth, optimize)
+
+
+def _reconstruct(lines, known, camera, origin, contacts, master=-1, origin_depth=None,
+                 optimize=True, measured_groups=None):
+    """Recover per-line depth from the axis, junctions and reference lengths.
+
+    For a ray r=(x,y,1) on a 3D line parallel to u, Z*(r cross u) is
+    constant. Thus q=|r cross u| is proportional to inverse depth, which is
+    affine along the projected line. Each line has one unknown multiplier k:
+    Z(t)=k/q(t). A joint gives k_j/k_i=q_j(t_j)/q_i(t_i).
+    """
+    n = len(lines)
+    rays = np.empty((n, 2, 3))
+    axes = np.empty((n, 1, 3))
+    for i, (a, b, axis) in enumerate(lines):
+        rays[i] = camera.ray(a), camera.ray(b)
+        axes[i, 0] = camera.R[:, axis]
+    perpendicular = np.cross(rays, axes)
+    q = np.linalg.norm(perpendicular, axis=2)
+    valid = (perpendicular[:, 0] * perpendicular[:, 1]).sum(axis=1) > EPS ** 2
+    valid &= q.min(axis=1) > EPS
+    valid &= np.linalg.norm(rays[:, 1] - rays[:, 0], axis=1) > EPS
+
+    # A user-confirmed origin joins its two lines even on extended guides.
+    # Normalise both to q(origin)=1 and give them the SAME scale variable.
+    owner = list(range(n))
+    origin_contact = None
+    if origin is not None:
+        if not 0 <= origin.index < n or origin.other >= n:
+            raise ValueError("Select an origin on the current guides.")
+        params = []
+        for i in (origin.index, origin.other):
+            if i < 0 or i == origin.index and params:
+                continue
+            t, _ = project(origin.pixel, lines[i])
+            value = _interpolate(q[i], t)
+            if not valid[i] or value <= EPS * max(q[i]):
+                raise ValueError("This corner lies at or beyond a vanishing point.")
+            q[i] /= value
+            params.append(t)
+        if len(params) == 2:
+            owner[origin.other] = origin.index
+            origin_contact = (origin.index, origin.other, *params)
+
+    graph = [[] for _ in lines]
+    for contact in contacts:
+        i, j, a, b = contact
+        if not valid[i] or not valid[j] or owner[i] == owner[j]:
+            continue
+        qi = _interpolate(q[i], a)
+        qj = _interpolate(q[j], b)
+        if min(qi, qj) <= 0:
+            continue
+        delta = log(qj / qi)
+        graph[owner[i]].append((owner[j], delta, contact))
+        graph[owner[j]].append((owner[i], -delta, contact))
+
+    inverse_z = np.zeros_like(q)
+    lengths = np.zeros(n)
+    metric = np.zeros(n, dtype=bool)
+    components = np.full(n, -1, dtype=int)
+    seen = set()
+    centre = None
+    for i in range(n):
+        if not valid[i] or i in seen or owner[i] != i:
+            continue
+        rel, joints = _relative_scales(graph, i, seen)
+        has_origin = origin is not None and origin.index in rel
+        if has_origin and origin_contact is not None:
+            rel[origin.other] = rel[origin.index]
+            joints.append(origin_contact)
+        ids = list(rel)
+        components[ids] = i
+        measured = known[ids] > 0
+        if not has_origin and not measured.any():
+            continue  # disconnected: there is no observable metric depth
+        inv = q[ids] / np.exp(list(rel.values()))[:, None]
+        if optimize:
+            _close_cycles(inv, ids, joints)
+        if has_origin:
+            value = _interpolate(inv[ids.index(origin.index)], params[0])
+            if value <= 0:
+                raise ValueError("The origin is behind the camera. Check the junctions.")
+
+        locked = has_origin and origin_depth is not None
+        if locked or measured.any():
+            pts = rays[ids] / inv[:, :, None]
+            nominal = np.linalg.norm(pts[:, 1] - pts[:, 0], axis=1)
+            if locked:
+                factor = origin_depth * value
+            elif master in rel and known[master] > 0:
+                factor = known[master] / nominal[ids.index(master)]
+            else:
+                # Eliminate a single absolute scale per component by least
+                # squares in world units. Never transfer scale across gaps.
+                ref = nominal[measured]
+                factor = (ref @ known[ids][measured]) / (ref @ ref)
+            metric[ids] = True
+            lengths[ids] = nominal * factor
+            if measured_groups is not None and measured.sum() >= 2:
+                measured_groups.append(np.asarray(ids)[measured])
+        else:
+            factor = 10.0 * value  # relative preview only
+        inverse_z[ids] = inv / factor
+        if has_origin:
+            centre = -(camera.R.T @ camera.ray(origin.pixel)) * (factor / value)
+    return Reconstruction(camera, lines, inverse_z, lengths, metric, origin, centre, components)
+
+
+def refine(camera, lines, known, origin, calibration_indices, *, focal_locked, centered):
+    """Jointly fit the calibration strokes and scale-independent dimension ratios.
+
+    Two dimensions constrain the camera only if they share a connected depth
+    graph. Eliminate the unknown absolute scale separately for every graph.
+    """
+    known = np.asarray(known, dtype=float)
+    if np.count_nonzero(known > 0) < 2:
+        return camera
+    contacts = _contacts(lines)
+    groups = []
+    _reconstruct(lines, known, camera, origin, contacts, measured_groups=groups)
+    if not groups:
+        return camera
+    guides = _line_data([lines[i] for i in calibration_indices])
+    ids = np.concatenate(groups)
+    # Convert relative length error to endpoint pixels. Cap the leverage of
+    # a very long reference: the real dimension can also be imprecise.
+    weights = np.array([min(150.0, 0.5 * hypot(lines[i][1][0] - lines[i][0][0],
+                                              lines[i][1][1] - lines[i][0][1])) for i in ids])
+
+    def dimensions(trial):
+        try:
+            model = _reconstruct(lines, known, trial, origin, contacts)
+        except ValueError:  # a trial may pass a VP or put a corner behind the camera
+            return None
+        lengths = model.lengths[ids]
+        if np.any(lengths <= 0):
+            return None
+        ratios = np.log(lengths / known[ids])
+        start = 0
+        for group in groups:
+            end = start + len(group)
+            ratios[start:end] -= ratios[start:end].mean()
+            start = end
+        return ratios * weights
+
+    columns = _columns(focal_locked, centered or camera.n_vps < 3)
+    return _finish(camera, guides, columns, True, dimensions)
