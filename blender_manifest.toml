@@ -2,7 +2,7 @@ schema_version = "1.0.0"
 
 id = "img2cube"
 version = "1.2.4"
-name = "img2cube"
+name = "IMG2CUBE"
 tagline = "Match a photo using linked edges, planes and real dimensions"
 maintainer = "Long Live The Cube <lylongfts@users.noreply.github.com>"
 type = "add-on"
