@@ -251,7 +251,7 @@ def refresh(scene, model):
 def accept(context, pixels):
     from . import operators
     p = context.scene.img2cube
-    if not p.solved or not p.origin_set:
+    if not p.solved or p.stale or not p.origin_set:
         raise ValueError('Solve the camera and set a floor origin first.')
     if len(pixels) != 4:
         raise ValueError('Mark four corners: O, W, D, H.')
@@ -335,7 +335,7 @@ class IMG2CUBE_OT_create_box(Operator):
 
     def execute(self, context):
         p = context.scene.img2cube
-        if not (p.solved and p.origin_set and 0 <= self.index < len(p.boxes)
+        if not (p.solved and not p.stale and p.origin_set and 0 <= self.index < len(p.boxes)
                 and p.boxes[self.index].valid):
             self.report({'ERROR'}, 'Solve the scale and reference before creating a box.')
             return {'CANCELLED'}

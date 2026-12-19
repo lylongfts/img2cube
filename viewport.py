@@ -70,6 +70,47 @@ def mapping(context, region):
                           rv.window_matrix)
 
 
+class Location(NamedTuple):
+    pixel: tuple
+    scale: tuple
+    area: int
+
+
+def locate(context, event, *, clamp=False):
+    """Modal events retain the invoking area, even over the other dual view."""
+    x, y = event.mouse_x, event.mouse_y
+    area = next((a for a in context.screen.areas
+                 if a.x <= x < a.x + a.width and a.y <= y < a.y + a.height), None)
+    if area is None or area.type not in {'IMAGE_EDITOR', 'VIEW_3D'}:
+        return None
+    window = None
+    for region in area.regions:
+        if not (region.x <= x < region.x + region.width and
+                region.y <= y < region.y + region.height):
+            continue
+        if region.type == 'WINDOW':
+            window = region
+        elif region.width > 1 and region.type in {'UI', 'TOOLS', 'HEADER', 'TOOL_HEADER', 'ASSET_SHELF'}:
+            return None
+    if window is None:
+        return None
+    if context.area == area:
+        canvas = mapping(context, window)
+    else:
+        with context.temp_override(area=area, region=window):
+            canvas = mapping(context, window)
+    if canvas is None:
+        return None
+    px, py = canvas.pixel(x - window.x, y - window.y)
+    p = context.scene.img2cube
+    if clamp:
+        px = min(max(0, px), p.image_width)
+        py = min(max(0, py), p.image_height)
+    elif not (0 <= px <= p.image_width and 0 <= py <= p.image_height):
+        return None
+    return Location((px, py), canvas.scale, area.as_pointer())
+
+
 # Blender computes a split's region sizes and sidebar categories on redraw.
 # Keep only identities until then, never RNA handles surviving area removal.
 _pending = {}

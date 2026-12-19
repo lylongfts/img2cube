@@ -1,64 +1,75 @@
 # img2cube
 
-Match a Blender camera to a single photo. Mark real edges and known dimensions **in the image**, reconstruct linked surfaces, and place 3D objects on them. No existing 3D model is needed to set scale.
+Match a Blender camera to one photo. Mark real edges and known dimensions **in the image**, reconstruct linked surfaces, and place 3D objects on them. No existing 3D model is needed to set scale.
 
 Free, GPL-3.0-or-later. Made by [Long Live The Cube](https://www.youtube.com/@longlivethecube) · [Support on Ko-fi](https://ko-fi.com/longlivethecube).
 
-## Install 1.1.0
+## Install 1.2.4
 
-1. Download the **platform ZIP** from [GitHub Releases](https://github.com/lylongfts/img2cube/releases/tag/v1.1.0), not GitHub's source archive. Choose Windows x64, Linux x64, macOS arm64 or macOS x64 (macOS 13+). Blender 4.2 or newer is required.
-2. If you have another copy installed, disable it first. In **Edit → Preferences → Get Extensions**, use the drop-down menu → **Install from Disk**. Select the ZIP without unpacking it.
-3. Open the sidebar with **N** in the Image Editor or 3D Viewport. Select **img2cube**.
+Use the platform ZIP, not the source archive. Choose Windows x64, Linux x64, macOS arm64 or macOS x64 (macOS 13+). Blender 4.2 or newer is required. Disable any other copy first. In **Edit → Preferences → Get Extensions**, use the drop-down menu → **Install from Disk** and select the ZIP without unpacking it. Open the sidebar with **N** in Image Editor or 3D Viewport and select **img2cube**.
 
-The [Blender Extensions listing](https://extensions.blender.org/add-ons/img2cube/) has its own approval and release schedule. For files from 1.0, back up the file, select the original photo at its original resolution, click **Use this image** and solve again. Old Empties without a binding are not relocated.
+[GitHub releases](https://github.com/lylongfts/img2cube/releases) · [Blender Extensions](https://extensions.blender.org/add-ons/img2cube/) (separate approval schedule).
 
-## What's new in 1.1.0
-
-- Local photo analysis, assisted lines, click-to-pick edges, draggable endpoints, magnifier, dual photo/camera workspace.
-- Robust calibration with outlier feedback, separate construction lines, manual lens and centre constraints, measured-ratio optimization and lockable scale.
-- Corrected portrait camera shifts and perspective depth, including T-junctions, closed loops and guide intersections. Snap points with valid bindings follow reference changes.
-- Furniture references from four photo marks, independent validation dimensions, linked planes, surface measurement and object placement.
-- Editable meshes, wire grids, perspective-correct camera texture, Cycles shadow catcher and holdout output.
+Back up older projects first. In 1.0 files select the same image at its original resolution and solve again. Unbound old Empties are not relocated. When editing a 1.1 drawing, check legacy endpoint and T connections. A crossing within two strokes is not proof that they meet in 3D.
 
 ## Match a room or facade
 
 ### 1. Start from the photo
 
-Open the photo in the Image Editor or choose the image in the 3D sidebar. **Use this image** creates a matched camera, sets it as scene camera and sets render resolution and square pixel aspect. **Image**, **Camera** and **Dual** share one reference per scene. Orbit freely to inspect geometry; drawing on a photo requires the matched Camera View or the Image Editor.
+Choose a reference in the img2cube image selector or **Open photo**. This creates the scene camera, matches render dimensions and sets square pixels. Switching to another reference clears bindings and measurements after confirmation; generated objects remain. **Image**, **Camera** and **Dual** use the same data. Orbit freely to check the scene. Drawing requires the Image Editor or the matched camera view.
 
-**Analyze Image** finds straight edges, corners, likely vanishing directions and closed four-sided outlines. **Edges** toggles the suggestions. Their colours group similar directions, not world axes. This is local image processing, not semantic recognition or a depth map. Reanalyze after changing sensitivity or editing the source pixels.
+**Select** automatically finds and shows straight edges on the photo. Click a highlighted edge to add it on the active X/Y/Z axis. Clicking a marked line selects it instead of adding it again. Shift-click adds to the selection. **Draw** places two endpoints manually, with assisted snapping by default. Detection runs locally; it finds image features, not depth or world axes. In **Advanced**, use **Analyze again** after changing pixels, or **Keep edges** to show detections outside Select. Neither is required for picking.
 
-### 2. Draw and calibrate
+### 2. Draw and match
 
-Use long, well-separated **Calibration** lines: at least two parallel-in-reality edges on each of two orthogonal axes. Use **Z** for verticals. Aim for three or more lines per direction so a wrong pick is detectable. Avoid curved lens-distorted edges, reflections, and furniture angled away from the room axes.
+Choose **X**, then click the two ends of one straight physical edge. Draw at least two long, separated strokes parallel in reality on each of two orthogonal axes. Use **Z** for verticals. More independent lines per direction help distinguish mistakes. Avoid reflections, lens distortion and furniture rotated away from the room axes. Each stroke takes two clicks; no polyline is started.
 
-- **Manual**: click exact endpoints. **Assisted**: snap to photo evidence and drawn geometry; Magnetic line fits the stroke to nearby contrast. **Auto Pick**: click a highlighted straight edge.
-- **X / Y / Z** switches the axis while drawing. **Tab** cycles nearby candidates, **Alt** magnifies, **Shift** bypasses magnets. **Esc** or right-click finishes the tool. Use **Edit** to drag a line endpoint.
-- **Solve camera** fits rotation and perspective. Two finite vanishing points assume a centred image. For a known lens, enter its equivalent on a **36 mm wide sensor**, not the physical focal length of a phone. **Live solve** recalculates on calibration edits. Check orange outliers and the mean endpoint error in pixels.
-- **Set origin** where two lines meet physically, preferably on the floor. A crossing in the photo alone is not proof of a 3D junction. **Lock camera** holds orientation, lens and shift. New lines then become **Construction** lines, used for depth and dimensions only.
+- Finish with **Done** or **Enter**. Draw and Select share a batch while adding edges. **Auto Solve** runs when you finish, provided at least two axes have two calibration lines each. Esc or right-click also ends the batch, discarding an unfinished stroke. Turn off Auto Solve in Advanced to solve manually.
+- Two finite vanishing directions normally assume a centred photo. A third family of parallel image lines can also locate the horizon on a shifted photo. For Z use two separated, upright architectural edges, not tapered furniture legs. **Lock centre** keeps the centre assumption. If convergence is insufficient, enter a known lens (equivalent for a **36 mm wide sensor**) in Advanced.
+- **Select** a stroke to change its axis or length, or drag an endpoint. Snap to a drawn endpoint to share a vertex. A vertex snapped onto the body of another stroke follows that support when edited. Use Shift for an independent mark. Select several edges to expose plane and constraint actions.
+- **Excluded** (orange) means a guide disagrees with its own axis and leaving it out improves the match. It stays editable and connected to geometry; the next match tests it again. Two guides on an axis are never enough to discard one automatically. With three, independent evidence is needed. In **Advanced**, turn off **Auto exclude outliers** to review instead.
+- **Review** highlights conflicts even when calibration failed. A group warning means the evidence does not distinguish a single culprit. Add another guide rather than guessing. **Isolate** shows related edges. **Hide** affects visibility only. **Disable** excludes from camera, dimensions and depth without deleting. Enable again from selection or Advanced → All lines.
+- **Preview fix** compares corrected directions and axis suggestions against the drawing without moving it. Select a specific flagged stroke first, or Review the group. **Apply fix** changes only the previewed lines; **Discard** leaves the drawing untouched. Select corrected strokes and **Restore original** to undo the adjustments. When there is no reliable solution, the last valid camera remains in place; resolve the conflict before placing objects.
+- **Advanced** also offers manual Solve, centre and lens controls, locks and line roles. Calibration lines vote for the camera. Construction lines participate in geometry and dimensions only. Lock the camera to add construction edges without changing the lens or orientation.
 
-### 3. Supply scale and check it independently
+Shortcuts while an img2cube line tool owns the photo: **D** draw, **X/Y/Z** set the direction for new strokes (relabel explicitly selected marks), **Shift-click** toggle selection, **B** drag a selection box, **F** Same Plane, **L** active length, **H** hide, **Delete** remove, **Ctrl+Z** undo. **Tab** cycles candidates, **Alt** magnifies, **Shift** bypasses magnets while drawing. **Esc** or right-click ends the tool.
 
-A single photo does not determine absolute size. Until a dimension is known, the origin network has a relative preview only. Measurements use the scene's units. Choose one or more methods:
+### 3. Constrain and measure
 
-- **Line:** select a drawn segment and enter its real length. Zero removes it. **Master** makes one length exact in its connected group. Detached groups need a measurement of their own; an apparent overlap is not enough.
-- **Furniture reference:** enter width, depth, height and the base elevation relative to the origin floor. Click the common bottom corner **O**, then the three adjacent corners **W**, **D**, **H**, each one edge from O, not a loop. The item can have its own horizontal rotation. Inspect the projected box and errors before creating a mesh or wireframe.
-- **Surface:** mark the floor, an anchored wall or a linked perpendicular extension. Enter a known AB or AD length, or measure a span between two photo points on the plane and enter its length.
+In **Geometry → Junction**, hover a corner, a T, a crossing or a meeting of extended lines. Check the highlighted pair (Tab cycles) and click only if those edges meet in space. The junction connects their depths, without creating an Empty. Neither a solved camera nor a measurement is required. Coincidence on the photo alone does not link independently marked strokes.
 
-With two or more connected line dimensions, **Optimize** also uses their ratios to refine an unlocked camera. Reserve another known dimension as **Check only**: it reports disagreement without influencing the fit. **Lock scale** holds the origin's optical depth. Check the fit from the side and above, not just in camera view. Even a tiny pixel error can hide a large depth error near the horizon.
+After matching, use **Set Origin** on a physical junction, ideally on the floor. This also confirms the junction. **Move Origin** changes the reference, not the earlier connection. Relative depth is not metric scale. Enter a length in scene units on a connected stroke, use a constrained separation, measure a supported photo plane or mark a furniture reference. Zero clears a reference. **Master** fixes one length within its group. **Check only** reports an independent discrepancy without fitting to it. Lock scale to keep the origin's optical depth. Separate groups need their own measurements or a real geometric relationship.
 
-### 4. Construct, measure and place
+**Geometry → Parallel:** click two lines or two plane interiors. For two marked lines the second is the reference direction. A new photo edge follows a marked one; for two new edges, choose X/Y/Z before the first click. This constrains direction in 3D, not angle in the photo. For two preselected lines, use **More constraints** to link or unlink them.
 
-Under **Surfaces & placement**, choose XY (floor), XZ or YZ (wall) and whether the plane passes through the origin or a resolved snap. **4 corners** uses a convex loop in perimeter order. **Confirm detected** lets you hover over a suggested outline, cycle with Tab, then click. **Infer axes from corners** assumes an axis-aligned rectangle; use a specific axis for ambiguous outlines. Neither mode can infer an unanchored wall's depth.
+**More constraints** relates the selected lines to the active (last selected) line. Confirm perpendicular axes, equal physical lengths, a shared horizontal elevation, or two level endpoints. **Join endpoints** moves the other selected endpoint to the active one. Use **Collinear** across an occlusion or **Virtual intersection** when two real edges meet beyond their visible ends. **Distance** measures perpendicular separation between parallel edges; first connect them, give them a common plane, or measure both depths. Remove a relation without deleting its strokes.
 
-- **Extend 90°** shares the selected edge. Click on the new plane to set its reach. A nonzero fixed reach overrides the photo. **Add parallel** uses a signed separation in scene units. Child surfaces follow parent changes.
-- **Line snaps** and **Snap on full plane** create bound Empties. The latter intersects the full infinite supporting plane. Rays at the horizon or behind the camera are rejected. Removing a support leaves its detached Empty in place.
-- With metric scale, select an editable object in Object Mode. In **Place active object**, choose contact, normal alignment, rotation and lift. Click the intended contact location. Placement changes the transform, not the model's size.
-- **Generate mesh** creates an independent snapshot, not a live modifier. Use an editable face, a non-rendering wire grid, photo projection, shadow catcher (Cycles), or occluder (holdout with transparent film). Recreate snapshots after changing calibration; existing mesh edits are not overwritten.
+### 4. Declare planes
+
+Press **Same Plane** and click two different edges. No Shift or dialog is needed. Marked lines are reused. For unmarked photo edges choose the active axis for each pick. Esc after the first pick cancels without adding a line. If two or more lines are already selected, **Same Plane** groups them directly.
+
+**Parallel planes:** in **Planes**, select one existing plane and choose **Parallel to** the other. Either can supply a missing standard orientation. The two planes keep separate heights and measurements. For example, a floor and a tabletop may both be XY without sharing an edge. Click **×** beside the link to remove it. **Offset copy** instead creates a new plane at a specified separation.
+
+Select any row in **Planes** to highlight its guides. A yellow mark means the plane is pending, not a camera error. The translucent **2D** outline only spans visible, noncollinear guides. It is not a mesh or depth estimate. Once depth is resolved the plane shows a perspective grid. To place it in 3D, connect it to the origin through real junctions or set a known length in its group and scale the origin.
+
+Two different directions determine XY, XZ or YZ. Parallel lines are grouped without guessing depth: add a line in another direction or choose the orientation in **Planes**. One edge can belong to two planes. Use **Add to** and **Unlink** to change membership. Removing a plane keeps its strokes. The group is named automatically; double-click its name to rename it. For a rotated or inclined plane select the lines and use **Advanced → Plane options**. Connect the plane to the origin or give it a usable metric reference.
+
+- **Standard:** XY floor or ceiling, XZ/YZ wall. The display patch bounds the selected edges; one edge alone uses a square unless given a reach.
+- **Rotated:** choose a base edge and a previously declared horizontal floor. The wall rises vertically from the floor-projected edge. Its local horizontal direction does not vote for a room axis.
+- **Inclined:** choose a resolved, nonvertical hinge and a signed tilt about its drawn A → B direction. Alternatively use three resolved noncollinear 3D snaps, not three free clicks. No unconstrained plane orientation is guessed.
+- **More plane tools:** four convex corners in perimeter order, confirmation of a detected outline, sized patches, perpendicular returns and parallel offsets. A photo quad needs an origin or snap anchor. Use known AB, AD or a measured span on scale-source planes. Independent checks do not set scale.
+
+### 5. Create and verify
+
+Under **Create**, use **Create 3D Points** or snap to a plane to generate bound Empties. Horizon and behind-camera intersections are rejected. Removing a support leaves its detached Empty in place. **Furniture reference** takes width, depth, height and base elevation. Click the common bottom corner **O**, then the three neighbouring **W**, **D**, **H** corners, not a perimeter loop. The item may have its own horizontal rotation.
+
+With metric scale, select an editable object in Object Mode, choose contact, normal alignment, rotation and lift, and click the intended contact location. Placement preserves model size. **Generate mesh** creates an independent editable face, wire grid, photo projection, Cycles shadow catcher or holdout occluder. Recreate snapshots after changing calibration; existing mesh edits are not overwritten.
+
+Check the match from the side and above, and compare an unused length. A small image residual does not guarantee accurate depth, especially near the horizon.
 
 ## Build and test
 
-Blender supplies NumPy. Each ZIP contains a single unmodified OpenCV Headless wheel. The extension makes no network requests and does not run pip. The maintainer-only download script needs Python 3.11+ and checks the pinned SHA-256 of each wheel. See [third-party notices](THIRD_PARTY_LICENSES.txt) and [LICENSE](LICENSE).
+Blender supplies NumPy. Each ZIP contains a single unmodified OpenCV Headless wheel. The extension makes no network requests and does not run pip. The maintainer-only download script needs Python 3.11+ and checks pinned SHA-256 hashes. See [third-party notices](THIRD_PARTY_LICENSES.txt) and [LICENSE](LICENSE).
 
 ```sh
 python tools/fetch_wheels.py
@@ -73,4 +84,4 @@ Install the local platform package in an isolated Blender user profile. With tha
 blender -b --factory-startup -Y --addons bl_ext.user_default.img2cube --python-exit-code 1 -P tests/test_blender.py
 ```
 
-The tests use independently projected geometry and synthetic image edges with known ground truth. Real-world accuracy also depends on the lens, measurements, visible edges and whether the chosen constraints hold.
+The tests use independently projected geometry and synthetic image features. Real-world accuracy depends on lens distortion, input measurements, visible edges and whether the chosen constraints actually hold.

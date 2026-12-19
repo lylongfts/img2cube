@@ -1,31 +1,51 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """One reconstruction shared by both editors, the camera, surfaces and Empties."""
 
-from functools import lru_cache
 from math import hypot
 
 import bpy
 import numpy as np
 from bpy.types import Operator
-from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty
+from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, StringProperty
+from bpy_extras.io_utils import ImportHelper
 
-from . import convert, picking, references, solver, surfaces, vision
+from . import convert, matching, picking, references, relations, solver, surfaces, topology, vision
+from .matching import current_camera, reconstruction
+from .topology import line as _line, lines as _lines
+
+EDGE_TOOLS = {'SELECT', 'PAIR', 'PARALLEL'}
+CAPTURE_TOOLS = EDGE_TOOLS | {'DRAW', 'JUNCTION'}
+
+
+def capturing(p):
+    # Select is also the editor. Editing existing marks alone stays live.
+    return p.tool in CAPTURE_TOOLS and (p.tool != 'SELECT' or p.pending_solve)
 
 
 def _size(p):
     return p.image_width, p.image_height
 
 
-def _line(s):
-    return (s.x1, s.y1), (s.x2, s.y2), s.axis
+def selected(p):
+    return tuple(i for i, s in enumerate(p.segments) if s.selected or i == p.selected_segment)
 
 
-def _lines(p):
-    return tuple(_line(s) for s in p.segments)
+def select(p, indices, active=-1):
+    ids = tuple(indices)
+    chosen = set(ids)
+    for i, s in enumerate(p.segments):
+        if s.selected != (i in chosen):
+            s.selected = i in chosen
+    p.selected_segment = active if active in chosen else (ids[-1] if ids else -1)
 
 
-def _known(p):
-    return tuple(0.0 if s.check_only else s.known_length for s in p.segments)
+def visible(p, i):
+    s = p.segments[i]
+    return not s.hidden and (not p.isolate or s.isolated)
+
+
+def usable(p, i):
+    return visible(p, i) and not p.segments[i].disabled
 
 
 def redraw(context):
@@ -33,54 +53,6 @@ def redraw(context):
         for area in context.screen.areas:
             if area.type in {'IMAGE_EDITOR', 'VIEW_3D'}:
                 area.tag_redraw()
-
-
-def _origin(p):
-    if p.origin_set:
-        return picking.Hit((p.origin_pixel_x, p.origin_pixel_y), p.origin_seg_a, p.origin_seg_b)
-    return None
-
-
-@lru_cache(maxsize=2)
-def _stored_camera(pp, focal, rotation, count, error):
-    return solver.Camera(np.asarray(pp), focal, np.asarray(rotation).reshape(3, 3), count, error)
-
-
-# A redraw should not re-run the optimizer. Never cache RNA pointers across undo.
-@lru_cache(maxsize=2)
-def _model(lines, known, pose, origin, master, locked, priors):
-    camera = _stored_camera(*pose)
-    if locked is not None or not priors:
-        return solver.reconstruct(lines, known, camera, origin, master=master, origin_depth=locked)
-    # Surface and furniture measurements give optical depth at the origin,
-    # never the depth of an arbitrary nearby point. Combine only that component.
-    if any(known):
-        base = solver.reconstruct(lines, known, camera, origin, master=master)
-        if base.metric[origin.index]:
-            if master >= 0 and base.components[origin.index] == base.components[master]:
-                return base
-            priors += (base.point(origin.index, origin.pixel)[2],)
-    depth = priors[0] if len(priors) == 1 else float(np.median(priors))
-    return solver.reconstruct(lines, known, camera, origin, master=master, origin_depth=depth)
-
-
-def reconstruction(p):
-    origin = _origin(p)
-    pose = ((p.solved_pp_x, p.solved_pp_y), p.solved_focal_px, tuple(p.rotation),
-            p.solved_n_vps, p.solve_residual_px)
-    locked = p.locked_depth if origin and p.scale_locked else None
-    priors = ()
-    if origin and locked is None:
-        cam = _stored_camera(*pose)
-        if p.boxes:
-            depth = references.fit(p, cam, origin.pixel)
-            if depth is not None:
-                priors += (float(depth),)
-        if p.surfaces:
-            depth = surfaces.fit(p, cam, origin.pixel)
-            if depth is not None:
-                priors += (float(depth),)
-    return _model(_lines(p), _known(p), pose, origin, p.master_index, locked, priors)
 
 
 def _apply_camera(scene, camera, centre):
@@ -97,11 +69,12 @@ def _position_snap(snap, position):
         snap.point.location = position
 
 
-def update_placement(scene):
+def update_placement(scene, model=None):
     p = scene.img2cube
-    if not p.solved or not p.origin_set or not p.camera_obj:
+    if not p.solved or p.stale or not p.origin_set or not p.camera_obj:
         return
-    model = reconstruction(p)
+    if model is None:
+        model = reconstruction(p)
     _apply_camera(scene, model.camera, model.centre)
     for snap in p.snaps:
         if snap.point and snap.segment >= 0:
@@ -118,155 +91,202 @@ def _forget_origin(p):
     p.origin_seg_a = p.origin_seg_b = -1
 
 
-def _refresh_corner(p):
-    a, b = p.origin_seg_a, p.origin_seg_b
-    if not (0 <= a < len(p.segments) and 0 <= b < len(p.segments)):
-        _forget_origin(p)
-        return
-    first, second = _line(p.segments[a]), _line(p.segments[b])
+def _checked_junction(p, hit):
+    if hit is None or any(not 0 <= i < len(p.segments) or not usable(p, i)
+                          for i in (hit.index, hit.other)):
+        raise ValueError('Pick two visible, enabled edges.')
+    first, second = _line(p.segments[hit.index]), _line(p.segments[hit.other])
     params = picking.intersection(first, second)
-    if params is not None:
-        x, y = picking.at(first, params[0])
-        if 0 <= x <= p.image_width and 0 <= y <= p.image_height:
-            p.origin_pixel_x, p.origin_pixel_y = x, y
-            p.origin_set = True
-            return
-    _forget_origin(p)
+    if params is None:
+        raise ValueError('Pick intersecting edges on different axes.')
+    x, y = picking.at(first, params[0])
+    if not (0 <= x <= p.image_width and 0 <= y <= p.image_height and
+            hypot(x - hit.pixel[0], y - hit.pixel[1]) < 0.001):
+        raise ValueError('Pick the current intersection inside the photo.')
+    return picking.Hit((x, y), hit.index, hit.other)
+
+
+def add_junction(scene, hit):
+    p = scene.img2cube
+    hit = _checked_junction(p, hit)
+    if not topology.connect(p, hit):
+        return False
+    select(p, (hit.index, hit.other))
+    if capturing(p) or not p.solved:
+        geometry_changed(scene)
+    else:
+        measurements_changed(scene)
+    return True
 
 
 def set_origin(scene, hit):
     p = scene.img2cube
-    previous = (p.origin_set, p.origin_pixel_x, p.origin_pixel_y, p.origin_seg_a, p.origin_seg_b)
+    if p.stale:
+        raise ValueError('Review line conflicts before setting a new origin.')
+    if not p.solved:
+        raise ValueError('Solve the camera before setting the origin.')
     if p.scale_locked:
         raise ValueError('Unlock scale before changing the origin')
+    hit = _checked_junction(p, hit)
+    # The solver already adds the proposed origin contact. Check its depth
+    # before committing either the new binding or the new origin to the scene.
+    strokes = _lines(p)
+    model = matching.graph(p, strokes, current_camera(p), hit, relations.constraints(p, strokes)[0])
+    topology.connect(p, hit)
+    matching.clear_preview(p)
     p.origin_pixel_x, p.origin_pixel_y = hit.pixel
     p.origin_seg_a, p.origin_seg_b = hit.index, hit.other
     p.origin_set = True
-    try:
-        update_placement(scene)
-    except (ValueError, np.linalg.LinAlgError):
-        (p.origin_set, p.origin_pixel_x, p.origin_pixel_y, p.origin_seg_a, p.origin_seg_b) = previous
-        raise
+    for s in p.segments:
+        if not s.outlier:
+            s.issue = ''
+    matching.check_depth(p, model)
+    update_placement(scene, model)
     p.message = ''
 
 
-def _solve(scene, optimize=False):
+def _publish(scene, model):
+    p = scene.img2cube
+    camera = model.camera
+    if not p.camera_locked:
+        p.solved_focal_px = camera.f
+        p.solved_pp_x, p.solved_pp_y = camera.pp
+        p.rotation = camera.R.ravel()
+        p.solved_n_vps = camera.n_vps
+        p.solve_residual_px = camera.residual
+    p.solved, p.stale = True, False
+    if model.origin is not None:
+        p.origin_set = True
+        p.origin_pixel_x, p.origin_pixel_y = model.origin.pixel
+        update_placement(scene, model)
+    else:
+        if p.origin_set:
+            p.message = 'Origin unavailable. Pick two enabled edges that meet.'
+        p.origin_set = False
+        for snap in p.snaps:
+            snap.valid = False
+        for surface in p.surfaces:
+            surface.valid = surface.metric = False
+        _apply_camera(scene, camera, -10.0 * camera.R[2])
+
+
+def _solve(scene, optimize=True):
     p = scene.img2cube
     if p.camera_obj is None:
-        raise ValueError('Use this image first')
-    if p.camera_locked:
-        update_placement(scene)
-        return
-    lines = _lines(p)
-    indices = tuple(i for i, s in enumerate(p.segments) if s.calibration)
-    focal = p.focal_mm * p.image_width / 36.0 if p.use_focal else None
-    camera = solver.calibrate(tuple(lines[i] for i in indices), _size(p),
-                              focal_px=focal, centered=p.centered)
-    _refresh_corner(p)
-    if optimize and not p.scale_locked:
-        camera = solver.refine(camera, lines, _known(p), _origin(p), indices,
-                               focal_locked=p.use_focal, centered=p.centered or camera.n_vps < 3)
-    if 36.0 * camera.f / p.image_width < 1.0:
-        raise ValueError('Focal length outside the Blender camera range')
-    p.solved_focal_px = camera.f
-    p.solved_pp_x, p.solved_pp_y = camera.pp
-    p.rotation = camera.R.ravel()
-    p.solved_n_vps = camera.n_vps
-    p.solve_residual_px = camera.residual
-    for i, error, outlier in zip(indices, camera.errors, camera.outliers):
-        s = p.segments[i]
-        s.error_px, s.outlier = float(error), bool(outlier)
-    p.solved = True
-    p.message = ''
-    if p.origin_set:
-        try:
-            update_placement(scene)
-            return
-        except ValueError as exc:
-            _forget_origin(p)
-            p.message = f'Pick a new origin: {exc}'
-    _apply_camera(scene, camera, -10.0 * camera.R[2])
+        raise ValueError('Use a reference photo first.')
+    p.pending_solve = False
+    try:
+        model = matching.fit(p, optimize)
+    except (ValueError, np.linalg.LinAlgError) as exc:
+        # Do not change the last good pose, anchors, placed objects or actual marks.
+        p.stale = p.solved
+        p.message = str(exc)
+        return False
+    _publish(scene, model)
+    return True
 
 
 def refresh(context):
-    """Metric changes must not silently recalibrate the lens."""
     update_placement(context.scene)
     redraw(context)
 
 
-def calibration_changed(scene):
+def _defer_match(p):
+    # Keep the last camera for perspective guides, not stale dimensions.
+    if not p.pending_solve:
+        matching.clear_feedback(p)
+        p.stale = p.solved
+        p.pending_solve = True
+
+
+def geometry_changed(scene):
     p = scene.img2cube
-    if p.camera_locked:
-        update_placement(scene)
+    if capturing(p):
+        _defer_match(p)
         return
-    p.solved = p.origin_set = False
-    p.message = ''
-    for s in p.segments:
-        if s.outlier:
-            s.outlier = False
-    if p.live_solve and p.camera_obj:
-        try:
-            _solve(scene)
-        except (ValueError, np.linalg.LinAlgError) as exc:
-            p.message = str(exc)
+    p.pending_solve = False
+    if p.camera_obj and (p.camera_locked or
+                         (p.live_solve and sum(n >= 2 for n in matching.calibration_counts(p)) >= 2)):
+        _solve(scene)
+    else:
+        matching.clear_feedback(p)
+        p.stale = p.solved
+        if p.segments and not p.live_solve:
+            p.message = 'Run Solve to update the match.'
+
+
+def calibration_changed(scene):
+    if not scene.img2cube.camera_locked:
+        geometry_changed(scene)
+
+
+def measurements_changed(scene):
+    p = scene.img2cube
+    if not p.solved or not p.camera_obj:
+        return
+    if (p.live_solve or p.camera_locked) and not p.scale_locked:
+        geometry_changed(scene)
+    elif not p.stale:
+        matching.clear_preview(p)
+        model = reconstruction(p)
+        for s in p.segments:
+            if not s.outlier:
+                s.issue = ''
+        matching.check_depth(p, model)
+        update_placement(scene, model)
 
 
 def _lines_changed(scene, calibrate):
     p = scene.img2cube
-    if calibrate:
-        calibration_changed(scene)
-    elif p.solved:
-        _refresh_corner(p)
-        try:
+    if calibrate or p.live_solve or p.camera_locked or not p.solved:
+        geometry_changed(scene)
+    elif not p.stale:
+        matching.clear_preview(p)
+        hit = matching.corner(p, _lines(p))
+        if hit:
+            p.origin_pixel_x, p.origin_pixel_y = hit.pixel
             update_placement(scene)
-        except ValueError as exc:
-            p.message = f'Pick a new origin: {exc}'
+        elif p.origin_set:
             _forget_origin(p)
 
 
-def add_line(scene, a, b):
-    p = scene.img2cube
+def same_edge(a, b, start, end):
+    return any(hypot(a[0]-x[0], a[1]-x[1]) < 0.5 and hypot(b[0]-y[0], b[1]-y[1]) < 0.5
+               for x, y in ((start, end), (end, start)))
+
+
+def check_edge(p, a, b):
     if hypot(a[0] - b[0], a[1] - b[1]) < 1.0:
         raise ValueError('Pick two distinct endpoints at least one image pixel apart')
-    axis = int(p.active_axis)
-    for s in p.segments:
-        if s.axis != axis:
-            continue
-        start, end, _ = _line(s)
-        if any(hypot(a[0]-x[0], a[1]-x[1]) < 0.5 and hypot(b[0]-y[0], b[1]-y[1]) < 0.5
-               for x, y in ((start, end), (end, start))):
-            raise ValueError('This edge is already drawn')
+    for i, s in enumerate(p.segments):
+        if same_edge(a, b, *_line(s)[:2]):
+            raise ValueError(f'Already marked as #{i+1}. Select the line to change its axis.')
+
+
+def add_line(scene, a, b, *, hits=None, axis=None, extend=False):
+    p = scene.img2cube
+    check_edge(p, a, b)
+    topology.ensure(p)
     s = p.segments.add()
-    s.axis = axis
+    s.axis = int(p.active_axis) if axis is None else axis
     s.calibration = not p.camera_locked and p.role == 'CALIBRATION'
     s.x1, s.y1 = a
     s.x2, s.y2 = b
-    p.selected_segment = len(p.segments) - 1
-    _lines_changed(scene, s.calibration)
-
-
-def edit_endpoint(scene, index, end, pixel):
-    p = scene.img2cube
-    s = p.segments[index]
-    if s.calibration and p.camera_locked:
-        raise ValueError('Unlock calibration to edit this line')
-    line = _line(s)
-    opposite = line[1-end]
-    if hypot(pixel[0]-opposite[0], pixel[1]-opposite[1]) < 1:
-        raise ValueError('This would collapse the line')
-    if p.scale_locked and index in (p.origin_seg_a, p.origin_seg_b):
-        raise ValueError('Unlock scale before moving the origin')
-    if end:
-        s.x2, s.y2 = pixel
+    s.isolated = p.isolate
+    topology.bind_new(p, hits)
+    previous = selected(p) if extend else ()
+    select(p, (*previous, len(p.segments) - 1))
+    if p.tool in CAPTURE_TOOLS and (s.calibration or p.live_solve or p.camera_locked):
+        _defer_match(p)
     else:
-        s.x1, s.y1 = pixel
-    # A point bound to the edited stroke retains its image-space parameter.
-    for snap in p.snaps:
-        if snap.segment == index:
-            t, _ = picking.project((snap.x, snap.y), line)
-            snap.x, snap.y = picking.at(_line(s), t)
-    p.selected_segment = index
-    _lines_changed(scene, s.calibration)
+        _lines_changed(scene, s.calibration)
+
+
+def edit_endpoint(scene, index, end, pixel, *, hit=None):
+    p = scene.img2cube
+    changes = topology.move(p, index, end, pixel, hit)
+    select(p, (index,))
+    _lines_changed(scene, any(p.segments[i].calibration for i in changes))
 
 
 def _remove_lines(scene, indices):
@@ -289,12 +309,20 @@ def _remove_lines(scene, indices):
                 p.snaps.remove(i)  # leave user's Empty in place
             elif snap.segment > index:
                 snap.segment -= 1
+        topology.remove(p, index)
+        surfaces.remove_line(p, index)
         p.segments.remove(index)
+    if p.selected_segment < 0:
+        p.selected_segment = next((i for i, s in enumerate(p.segments) if s.selected), -1)
+    if not any(s.isolated for s in p.segments):
+        p.isolate = False
     _lines_changed(scene, calibrate)
 
 
 def _add_snap(scene, hit, surface=-1):
     p = scene.img2cube
+    if p.stale or not p.origin_set or (surface < 0 and hit.index >= 0 and p.segments[hit.index].disabled):
+        return False
     model = reconstruction(p)
     if surface >= 0:
         position = surfaces.world_point(p, model, surface, hit.pixel)
@@ -323,14 +351,90 @@ def _add_snap(scene, hit, surface=-1):
 
 
 def _input_image(context):
+    p = context.scene.img2cube
+    if p.pick_image and p.pick_image != p.source_image:
+        return p.pick_image
     if context.space_data and context.space_data.type == 'IMAGE_EDITOR':
         return context.space_data.image
-    return context.scene.img2cube.pick_image
+    return p.pick_image
 
 
 def _switching(p, image):
     return bool(p.image_name and ((p.source_image != image if p.source_image else p.image_name != image.name)
                                   or _size(p) != tuple(image.size)))
+
+
+def use_photo(context, image):
+    scene = context.scene
+    p = scene.img2cube
+    if not image or min(image.size) <= 0:
+        raise ValueError('Select a loaded image with nonzero dimensions.')
+    if _switching(p, image):
+        p.tool = p.message = ''
+        p.pending_solve = False
+        for collection in (p.segments, p.attachments, p.relations, p.snaps, p.boxes, p.surfaces, p.plane_links):
+            collection.clear()
+        p.next_node = 1
+        p.property_unset('surface_options')
+        p.property_unset('box_options')
+        p.selected_segment = p.master_index = p.active_surface = -1
+        p.solved = p.stale = p.camera_locked = p.isolate = p.preview_fix = False
+        p.role = 'CALIBRATION'
+        _forget_origin(p)
+        vision.clear()
+    if p.source_image is None and p.image_name == image.name:
+        p.solved = p.origin_set = False
+        old = scene.camera
+        if old and old.name == 'img2cube_camera':
+            p.camera_obj = old
+    p.source_image = image
+    if p.pick_image != image:
+        p.pick_image = image
+    p.image_name = image.name
+    p.image_width, p.image_height = image.size
+    scene.render.resolution_x, scene.render.resolution_y = image.size
+    scene.render.pixel_aspect_x = scene.render.pixel_aspect_y = 1.0
+    if not p.camera_obj:
+        p.camera_obj = bpy.data.objects.new('img2cube_camera', bpy.data.cameras.new('img2cube_camera'))
+    if p.camera_obj.name not in scene.objects:
+        scene.collection.objects.link(p.camera_obj)
+    cam = p.camera_obj.data
+    cam.show_background_images = True
+    cam.background_images.clear()
+    bg = cam.background_images.new()
+    bg.image, bg.alpha = image, 1.0
+    scene.camera = p.camera_obj
+    space = context.space_data
+    if space.type == 'VIEW_3D':
+        space.camera = p.camera_obj
+        space.region_3d.view_perspective = 'CAMERA'
+    elif space.type == 'IMAGE_EDITOR':
+        space.image = image
+    update_placement(scene)
+    redraw(context)
+
+
+class IMG2CUBE_OT_open_photo(Operator, ImportHelper):
+    """Open the photo, set up the matched camera and use this image in both views"""
+    bl_idname = 'img2cube.open_photo'
+    bl_label = 'Open photo'
+    bl_options = {'UNDO'}
+    filter_glob: StringProperty(default=';'.join('*' + ext for ext in sorted(bpy.path.extensions_image)),
+                                options={'HIDDEN'})
+
+    def execute(self, context):
+        try:
+            image = bpy.data.images.load(self.filepath, check_existing=True)
+            p = context.scene.img2cube
+            if p.segments and _switching(p, image):
+                p.pick_image = image
+                bpy.ops.img2cube.setup('INVOKE_DEFAULT')
+                return {'FINISHED'}
+            use_photo(context, image)
+        except (RuntimeError, ValueError) as exc:
+            self.report({'WARNING'}, str(exc))
+            return {'CANCELLED'}
+        return {'FINISHED'}
 
 
 class IMG2CUBE_OT_setup(Operator):
@@ -354,50 +458,16 @@ class IMG2CUBE_OT_setup(Operator):
         return self.execute(context)
 
     def execute(self, context):
-        scene = context.scene
-        p = scene.img2cube
-        image = _input_image(context)
-        if _switching(p, image):
-            p.tool = ''
-            p.segments.clear()
-            p.snaps.clear()
-            p.boxes.clear()
-            p.surfaces.clear()
-            p.property_unset('surface_options')
-            p.property_unset('box_options')
-            p.selected_segment = p.master_index = p.active_surface = -1
-            p.solved = p.camera_locked = False
-            p.message = ''
-            _forget_origin(p)
-            vision.clear()
-        if p.source_image is None and p.image_name == image.name:
-            # 1.0 files stored calibration inputs but no rotation or camera pointer.
-            p.solved = p.origin_set = False
-            old = scene.camera
-            if old and old.name == 'img2cube_camera':
-                p.camera_obj = old
-        p.source_image = p.pick_image = image
-        p.image_name = image.name
-        p.image_width, p.image_height = image.size
-        scene.render.resolution_x, scene.render.resolution_y = image.size
-        scene.render.pixel_aspect_x = scene.render.pixel_aspect_y = 1.0
-        if not p.camera_obj:
-            p.camera_obj = bpy.data.objects.new('img2cube_camera', bpy.data.cameras.new('img2cube_camera'))
-        if p.camera_obj.name not in scene.objects:
-            scene.collection.objects.link(p.camera_obj)
-        cam = p.camera_obj.data
-        cam.show_background_images = True
-        cam.background_images.clear()
-        bg = cam.background_images.new()
-        bg.image = image
-        bg.alpha = 1.0
-        scene.camera = p.camera_obj
-        if context.space_data.type == 'VIEW_3D':
-            context.space_data.camera = p.camera_obj
-            context.space_data.region_3d.view_perspective = 'CAMERA'
-        update_placement(scene)
-        redraw(context)
+        use_photo(context, _input_image(context))
         return {'FINISHED'}
+
+
+def analyze_photo(window, p):
+    window.cursor_set('WAIT')
+    try:
+        return vision.analyze(p.source_image, p.sensitivity)
+    finally:
+        window.cursor_set('DEFAULT')
 
 
 class IMG2CUBE_OT_analyze(Operator):
@@ -409,15 +479,12 @@ class IMG2CUBE_OT_analyze(Operator):
         p = context.scene.img2cube
         if not p.source_image:
             return {'CANCELLED'}
-        context.window.cursor_set('WAIT')
         try:
             vision.clear()
-            analysis = vision.analyze(p.source_image, p.sensitivity)
+            analysis = analyze_photo(context.window, p)
         except (ImportError, ValueError, RuntimeError) as exc:
             self.report({'ERROR'}, f'Analyze Image: {exc}')
             return {'CANCELLED'}
-        finally:
-            context.window.cursor_set('DEFAULT')
         self.report({'INFO'}, f'{len(analysis.lines)} edges, {len(analysis.corners)} corners, '
                               f'{len(analysis.quads)} candidate planes')
         redraw(context)
@@ -480,13 +547,122 @@ class IMG2CUBE_OT_line_action(Operator):
             if p.camera_locked:
                 return {'CANCELLED'}
             s.calibration = not s.calibration
-            s.outlier = False
+            s.outlier = s.excluded = False
             calibration_changed(context.scene)
         else:
             if s.check_only or not s.known_length or p.scale_locked:
                 return {'CANCELLED'}
             p.master_index = -1 if p.master_index == self.index else self.index
-            update_placement(context.scene)
+            measurements_changed(context.scene)
+        redraw(context)
+        return {'FINISHED'}
+
+
+def _review(p, ids):
+    p.isolate = False
+    for i in ids:
+        p.segments[i].hidden = False
+    select(p, ids)
+
+
+def _isolate(p, ids):
+    p.isolate = not p.isolate
+    if not p.isolate:
+        return
+    group = set(ids)
+    for surface in p.surfaces:
+        if surface.kind == 'LINES' and any(m.index in ids for m in surface.members):
+            group.update(m.index for m in surface.members)
+    for r in p.relations:
+        if r.a in ids or r.b in ids:
+            group.update((r.a, r.b))
+    nodes = {n for i in ids for n in p.segments[i].nodes if n}
+    axes = {p.segments[i].axis for i in ids if p.segments[i].outlier}
+    for i, s in enumerate(p.segments):
+        s.isolated = i in group or s.axis in axes or not nodes.isdisjoint(s.nodes)
+
+
+_SELECTION_ACTIONS = [
+        ('REVIEW', 'Review', 'Select the flagged strokes in both views'),
+        ('ISOLATE', 'Isolate', 'Limit the overlay to the selected group and related lines'),
+        ('HIDE', 'Hide', 'Hide without excluding from the camera or depth graph'),
+        ('SHOW', 'Show all', 'Reveal hidden and isolated lines'),
+        ('DISABLE', 'Disable / enable', 'Exclude from both camera and depth; keep original marks'),
+        ('AXIS', 'Change axis', 'Relabel selected lines without redrawing'),
+        ('PREVIEW', 'Preview fix', 'Compare proposed corrections with original endpoints'),
+        ('CANCEL', 'Discard preview', 'Leave the original drawing untouched'),
+        ('APPLY', 'Apply fix', 'Apply the preview to all affected lines and solve again'),
+        ('RESTORE', 'Restore', 'Restore the marks from before the first correction'),
+        ('DELETE', 'Delete lines', 'Remove the selected lines, retaining generated objects')]
+
+
+class IMG2CUBE_OT_selection(Operator):
+    """Edit the selected strokes or review a camera conflict without deleting the drawing"""
+    bl_idname = 'img2cube.selection'
+    bl_label = 'Line selection'
+    bl_options = {'UNDO'}
+    action: EnumProperty(items=_SELECTION_ACTIONS)
+    index: IntProperty(default=-1)
+    axis: IntProperty(min=0, max=2)
+
+    @classmethod
+    def description(cls, context, properties):
+        return next(text for key, _, text in _SELECTION_ACTIONS if key == properties.action)
+
+    def execute(self, context):
+        scene = context.scene
+        p = scene.img2cube
+        action = self.action
+        if self.index >= len(p.segments):
+            return {'CANCELLED'}
+        ids = (self.index,) if self.index >= 0 else selected(p)
+        try:
+            if action == 'REVIEW':
+                if self.index < 0:
+                    ids = tuple(i for i, s in enumerate(p.segments) if s.issue)
+                _review(p, ids)
+            elif action == 'SHOW':
+                p.isolate = False
+                for s in p.segments:
+                    s.hidden = False
+            elif action == 'ISOLATE' and (ids or p.isolate):
+                _isolate(p, ids)
+            elif action == 'CANCEL':
+                matching.clear_preview(p)
+            elif action == 'APPLY':
+                matching.apply(p)
+                geometry_changed(scene)
+            elif action == 'PREVIEW':
+                if not any(p.segments[i].outlier for i in ids):
+                    ids = tuple(i for i, s in enumerate(p.segments) if s.outlier)
+                matching.preview(p, ids)
+                _review(p, tuple(i for i, s in enumerate(p.segments) if s.fixable))
+            elif not ids:
+                raise ValueError('Select one or more lines first.')
+            elif action == 'HIDE':
+                for i in ids:
+                    p.segments[i].hidden = True
+                select(p, ())
+            elif action == 'DELETE':
+                _remove_lines(scene, ids)
+            elif action == 'RESTORE':
+                matching.restore(p, ids)
+                geometry_changed(scene)
+            elif action in {'AXIS', 'DISABLE'}:
+                if p.camera_locked and any(p.segments[i].calibration for i in ids):
+                    raise ValueError('Unlock the camera before changing calibration lines.')
+                if p.scale_locked and (p.origin_seg_a in ids or p.origin_seg_b in ids):
+                    raise ValueError('Unlock scale before changing the origin.')
+                disable = any(not p.segments[i].disabled for i in ids)
+                for i in ids:
+                    if action == 'AXIS':
+                        p.segments[i].axis = self.axis
+                    else:
+                        p.segments[i].disabled = disable
+                geometry_changed(scene)
+        except (ValueError, np.linalg.LinAlgError) as exc:
+            self.report({'WARNING'}, str(exc))
+            return {'CANCELLED'}
         redraw(context)
         return {'FINISHED'}
 
@@ -516,14 +692,16 @@ class IMG2CUBE_OT_solve(Operator):
     bl_idname = 'img2cube.solve'
     bl_label = 'Solve camera'
     bl_options = {'REGISTER', 'UNDO'}
-    optimize: BoolProperty(default=False)
+    optimize: BoolProperty(default=True)
 
     def execute(self, context):
         p = context.scene.img2cube
-        try:
-            _solve(context.scene, self.optimize)
-        except (ValueError, np.linalg.LinAlgError) as exc:
-            self.report({'ERROR'}, str(exc))
+        if p.camera_obj is None:
+            self.report({'WARNING'}, 'Use a reference photo first.')
+            return {'CANCELLED'}
+        if not _solve(context.scene, self.optimize):
+            self.report({'WARNING'}, p.message)
+            redraw(context)
             return {'CANCELLED'}
         if p.message:
             self.report({'WARNING'}, p.message)
@@ -543,8 +721,9 @@ class IMG2CUBE_OT_lock(Operator):
 
     def execute(self, context):
         p = context.scene.img2cube
-        if not p.solved and not (self.scale and p.scale_locked):
+        if (not p.solved or p.stale) and not (p.scale_locked if self.scale else p.camera_locked):
             return {'CANCELLED'}
+        matching.clear_preview(p)
         if self.scale:
             if not p.scale_locked:
                 m = reconstruction(p)
@@ -553,7 +732,7 @@ class IMG2CUBE_OT_lock(Operator):
                     return {'CANCELLED'}
                 p.locked_depth = m.point(m.origin.index, m.origin.pixel)[2]
             p.scale_locked = not p.scale_locked
-            update_placement(context.scene)
+            measurements_changed(context.scene)
         else:
             p.camera_locked = not p.camera_locked
             p.role = 'CONSTRUCTION' if p.camera_locked else 'CALIBRATION'
@@ -578,8 +757,8 @@ class IMG2CUBE_OT_clear_snap_points(Operator):
         return {'FINISHED'}
 
 
-CLASSES = (IMG2CUBE_OT_setup, IMG2CUBE_OT_analyze, IMG2CUBE_OT_clear_axis,
-           IMG2CUBE_OT_remove_segment, IMG2CUBE_OT_line_action,
+CLASSES = (*relations.CLASSES, IMG2CUBE_OT_open_photo, IMG2CUBE_OT_setup, IMG2CUBE_OT_analyze, IMG2CUBE_OT_clear_axis,
+           IMG2CUBE_OT_remove_segment, IMG2CUBE_OT_line_action, IMG2CUBE_OT_selection,
            IMG2CUBE_OT_set_segment_length, IMG2CUBE_OT_solve, IMG2CUBE_OT_lock,
            IMG2CUBE_OT_clear_snap_points)
 
@@ -592,5 +771,4 @@ def register():
 def unregister():
     for cls in reversed(CLASSES):
         bpy.utils.unregister_class(cls)
-    _stored_camera.cache_clear()
-    _model.cache_clear()
+    matching.clear_cache()

@@ -6,16 +6,18 @@ R maps Blender world vectors into that camera frame. Depth means optical Z,
 not distance along a unit ray.
 """
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from itertools import combinations, product
 from math import exp, hypot, log
 
 import numpy as np
 
 from .picking import intersection, project
+from .surface_geometry import MissingDepth
 
 EPS = 1e-9
 _INLIER_PX = 3.0
+NEEDS_ANCHOR = 'Link this group to the origin or a measurement.'
 
 
 @dataclass
@@ -41,7 +43,7 @@ def _guides(points):
 
 
 def _vp_candidates(mid, normals):
-    """Robust homogeneous VPs in centred, image-size-normalised coordinates."""
+    """Two-line RANSAC in homogeneous coordinates, including VPs at infinity."""
     count = len(mid)
     if count < 2:
         return []
@@ -87,7 +89,7 @@ def _vp_candidates(mid, normals):
             parallel = np.linalg.svd(normals[keep], full_matrices=False)[2][-1]
             spread = np.mean(np.abs(normals[keep] @ parallel))
             scatter = np.mean(np.abs(rows[keep] @ v))
-            if spread < max(0.05, 2 * scatter):
+            if spread < max(0.5, 2 * scatter):  # subpixel endpoint drift is not convergence
                 v = np.array((*parallel, 0.0))
         result.append(v)
         if len(result) == 3 or keep.all():
@@ -110,6 +112,13 @@ def vanishing_point(segments):
     return centre + scale * v[:2] / v[2]
 
 
+def _focal(a, b, pp):
+    f2 = -(a - pp) @ (b - pp)
+    if not np.isfinite(f2) or f2 <= EPS:
+        raise ValueError("Inconsistent vanishing points. Check the axes and image crop.")
+    return float(np.sqrt(f2))
+
+
 def solve_intrinsics(vps, image_wh):
     """Principal point: VP triangle orthocentre, or image centre for two VPs."""
     a, b = vps[:2]
@@ -122,10 +131,7 @@ def solve_intrinsics(vps, image_wh):
             raise ValueError("Collinear vanishing points. Check the axis labels.") from exc
     else:
         pp = np.array(image_wh, dtype=float) / 2.0
-    f2 = -(a - pp) @ (b - pp)
-    if not np.isfinite(f2) or f2 <= EPS:
-        raise ValueError("Inconsistent vanishing points. Check the axes and image crop.")
-    return pp, float(np.sqrt(f2))
+    return pp, _focal(a, b, pp)
 
 
 def _oriented(R):
@@ -276,8 +282,8 @@ def _line_data(lines):
     return mid, normals, axes
 
 
-def calibrate(lines, image_wh, *, focal_px=None, centered=False, optimize=True):
-    """Fit labelled Manhattan directions, then minimise joint optical error."""
+def _prepare(lines, image_wh, focal_px):
+    """Share the axis hypotheses between the camera fit and diagnostics."""
     centre = np.asarray(image_wh, dtype=float) / 2
     if not np.isfinite(centre).all() or centre.min() <= 0:
         raise ValueError("Use an image with a positive width and height.")
@@ -292,6 +298,18 @@ def calibrate(lines, image_wh, *, focal_px=None, centered=False, optimize=True):
         vps = _vp_candidates((mid[ids] - centre) / scale, normals[ids])
         if vps:
             groups[axis] = [np.array((*(centre * v[2] + scale * v[:2]), v[2])) for v in vps]
+    return guides, groups
+
+
+def calibrate(lines, image_wh, *, focal_px=None, centered=False, optimize=True):
+    """Fit labelled Manhattan directions, then minimise joint optical error."""
+    guides, groups = _prepare(lines, image_wh, focal_px)
+    return _calibrate(guides, groups, image_wh, focal_px, centered, optimize)
+
+
+def _calibrate(guides, groups, image_wh, focal_px, centered, optimize=True):
+    centre = np.asarray(image_wh, dtype=float) / 2
+    scale = max(image_wh)
     if len(groups) < 2:
         raise ValueError("Need two axes with distinct, separated lines on each.")
 
@@ -304,7 +322,17 @@ def calibrate(lines, image_wh, *, focal_px=None, centered=False, optimize=True):
             continue
         converged = True
         free_pp = len(finite) == 3 and not centered
-        if free_pp:
+        if not centered and len(finite) == 2 and len(vps) == 3:
+            # An orthogonal family at infinity puts the principal point on
+            # the line through the two finite VPs. Only the shift normal to
+            # that line is observable; retain the centred coordinate along it.
+            a, b = (vps[i][:2] / vps[i][2] for i in finite)
+            horizon = b - a
+            span2 = horizon @ horizon
+            if span2 < EPS:
+                continue
+            pp = a + horizon * (((centre - a) @ horizon) / span2)
+        elif free_pp:
             try:
                 pp, f = solve_intrinsics([vps[i][:2] / vps[i][2] for i in finite], image_wh)
             except ValueError:
@@ -321,7 +349,7 @@ def calibrate(lines, image_wh, *, focal_px=None, centered=False, optimize=True):
                 if focal_px is not None:
                     f = float(focal_px)
                 elif not free_pp:
-                    _, f = solve_intrinsics([v[:2] / v[2] for v in points], image_wh)
+                    f = _focal(points[0][:2] / points[0][2], points[1][:2] / points[1][2], pp)
                 R = solve_rotation(points, pp, f, pair)
             except ValueError:
                 continue
@@ -378,6 +406,7 @@ class Reconstruction:
     origin: object
     centre: np.ndarray | None = None
     components: np.ndarray | None = None
+    issues: dict = field(default_factory=dict)
 
     def point(self, index, pixel):
         """Perspective-correct position on a segment or its forward extension."""
@@ -402,26 +431,25 @@ def _relative_scales(graph, start, seen):
     relative = {start: 0.0}
     queue = [start]
     edges = []
-    contacts = []
     for i in queue:
-        for j, delta, contact in graph[i]:
+        for j, delta, relation in graph[i]:
             if i < j:
-                edges.append((i, j, delta))
-                contacts.append(contact)
+                edges.append((i, j, delta, relation))
             if j not in relative:
                 relative[j] = relative[i] + delta
                 queue.append(j)
     seen.update(queue)
-    if len(edges) >= len(queue):
+    if len(edges) >= len(queue) and any(abs(relative[j] - relative[i] - d) > 1e-12
+                                        for i, j, d, _ in edges):
         # Fix the first scale to 1; only ratios are observable from a photo.
         col = {i: k for k, i in enumerate(queue)}
         A = np.zeros((len(edges), len(queue)))
         b = np.empty(len(edges))
-        for row, (i, j, delta) in enumerate(edges):
+        for row, (i, j, delta, _) in enumerate(edges):
             A[row, col[i]], A[row, col[j]], b[row] = -1, 1, delta
         x = np.linalg.lstsq(A[:, 1:], b, rcond=None)[0]
         relative.update(zip(queue[1:], x))
-    return relative, contacts
+    return relative, edges
 
 
 def _close_cycles(inv, ids, contacts):
@@ -448,167 +476,502 @@ def _close_cycles(inv, ids, contacts):
             raise ValueError("Conflicting depth loop. Check the junctions and axes.")
 
 
-def _contacts(lines):
-    contacts = []
-    for i, first in enumerate(lines):
-        for j in range(i):
-            contact = _contact(first, lines[j])
-            if contact is not None:
-                contacts.append((i, j, *contact))
-    return contacts
+def _contacts(lines, active):
+    for i, j in combinations(active, 2):
+        contact = _contact(lines[i], lines[j])
+        if contact is not None:
+            yield i, j, *contact
 
 
-def reconstruct(lines, known, camera, origin=None, *, master=-1, origin_depth=None, optimize=True):
-    """Recover connected depths; a locked optical depth takes priority over a master."""
-    if origin_depth is not None and (origin is None or not np.isfinite(origin_depth) or origin_depth <= 0):
-        raise ValueError("A locked scale needs an origin and a positive optical depth.")
-    return _reconstruct(lines, np.asarray(known, dtype=float), camera, origin, _contacts(lines),
-                        master, origin_depth, optimize)
+@dataclass
+class _Plane:
+    ids: tuple
+    normal: np.ndarray
+    local: bool
+    # Signed plane offset from the camera in units of the origin's optical depth.
+    offset: float | None = None
+    kind: str = 'PLANE'
 
 
-def _reconstruct(lines, known, camera, origin, contacts, master=-1, origin_depth=None,
-                 optimize=True, measured_groups=None):
-    """Recover per-line depth from the axis, junctions and reference lengths.
+class _Problem:
+    """Camera-independent declarations, shared across numerical derivatives."""
 
-    For a ray r=(x,y,1) on a 3D line parallel to u, Z*(r cross u) is
-    constant. Thus q=|r cross u| is proportional to inverse depth, which is
-    affine along the projected line. Each line has one unknown multiplier k:
-    Z(t)=k/q(t). A joint gives k_j/k_i=q_j(t_j)/q_i(t_i).
-    """
-    n = len(lines)
-    rays = np.empty((n, 2, 3))
-    axes = np.empty((n, 1, 3))
-    for i, (a, b, axis) in enumerate(lines):
-        rays[i] = camera.ray(a), camera.ray(b)
-        axes[i, 0] = camera.R[:, axis]
-    perpendicular = np.cross(rays, axes)
-    q = np.linalg.norm(perpendicular, axis=2)
-    valid = (perpendicular[:, 0] * perpendicular[:, 1]).sum(axis=1) > EPS ** 2
-    valid &= q.min(axis=1) > EPS
-    valid &= np.linalg.norm(rays[:, 1] - rays[:, 0], axis=1) > EPS
+    def __init__(self, lines, known, origin, master, origin_depth, optimize,
+                 constraints, disabled, junctions):
+        self.lines = lines
+        self.known = np.asarray(known, dtype=float)
+        self.master = master
+        self.optimize = optimize
+        disabled = set(disabled)
+        self.active = [i for i in range(len(lines)) if i not in disabled]
+        if origin is not None:
+            if not 0 <= origin.index < len(lines) or origin.other >= len(lines):
+                raise ValueError("Select an origin on the current guides.")
+            if origin.index in disabled:
+                if origin.other < 0 or origin.other in disabled:
+                    origin = origin_depth = None
+                else:
+                    origin = origin._replace(index=origin.other, other=-1)
+            elif origin.other in disabled:
+                origin = origin._replace(other=-1)
+        if origin_depth is not None and (origin is None or not np.isfinite(origin_depth) or origin_depth <= 0):
+            raise ValueError("A locked scale needs an origin and a positive optical depth.")
+        self.origin = origin
+        self.origin_depth = origin_depth
+        self.contacts = list(_contacts(lines, self.active)) if junctions is None else [
+            entry for entry in junctions if not disabled.intersection(entry[:2])]
+        self.origin_params = {}
+        if origin is not None:
+            for i in (origin.index, origin.other):
+                if i >= 0:
+                    self.origin_params[i] = project(origin.pixel, lines[i])[0]
+            self.origin_t = self.origin_params[origin.index]
+            if len(self.origin_params) == 2:
+                self.contacts.append((origin.index, origin.other, self.origin_t, self.origin_params[origin.other]))
+        self.constraints = []
+        self.planes = []
+        self.anchored = []
+        for kind, ids, value in constraints:
+            if kind == 'PLANE':
+                ids = tuple(i for i in ids if i not in disabled)
+                if ids:
+                    (self.anchored if hasattr(value, 'resolve') else self.planes).append((ids, value))
+            elif disabled.isdisjoint(ids):
+                if kind == 'HEIGHT':
+                    self.planes.append((ids, None))
+                else:
+                    self.constraints.append((kind, ids, value))
+        # Bound the influence of a long stroke; real dimensions can be imprecise.
+        self.weight = np.zeros(len(lines))
+        for i in self.active:
+            a, b, _ = lines[i]
+            self.weight[i] = min(150.0, 0.5 * hypot(b[0] - a[0], b[1] - a[1]))
 
-    # A user-confirmed origin joins its two lines even on extended guides.
-    # Normalise both to q(origin)=1 and give them the SAME scale variable.
-    owner = list(range(n))
-    origin_contact = None
-    if origin is not None:
-        if not 0 <= origin.index < n or origin.other >= n:
-            raise ValueError("Select an origin on the current guides.")
-        params = []
-        for i in (origin.index, origin.other):
-            if i < 0 or i == origin.index and params:
+    def solve(self, camera, observations=None):
+        rays = np.zeros((len(self.lines), 2, 3))
+        axes = np.zeros((len(self.lines), 1, 3))
+        for i in self.active:
+            a, b, axis = self.lines[i]
+            rays[i] = camera.ray(a), camera.ray(b)
+            axes[i, 0] = camera.R[:, axis]
+
+        planes, failed = [], {}
+        # An inclined plane may depend on points from an earlier rotated plane.
+        # Resolve in declaration order and recompute the anchors for each camera.
+        for ids, value in self.planes + self.anchored:
+            if value is None:
+                planes.append(_Plane(ids, np.array((0., 0., 1.)), False, kind='HEIGHT'))
                 continue
-            t, _ = project(origin.pixel, lines[i])
-            value = _interpolate(q[i], t)
-            if not valid[i] or value <= EPS * max(q[i]):
-                raise ValueError("This corner lies at or beyond a vanishing point.")
-            q[i] /= value
-            params.append(t)
-        if len(params) == 2:
-            owner[origin.other] = origin.index
-            origin_contact = (origin.index, origin.other, *params)
-
-    graph = [[] for _ in lines]
-    for contact in contacts:
-        i, j, a, b = contact
-        if not valid[i] or not valid[j] or owner[i] == owner[j]:
-            continue
-        qi = _interpolate(q[i], a)
-        qj = _interpolate(q[j], b)
-        if min(qi, qj) <= 0:
-            continue
-        delta = log(qj / qi)
-        graph[owner[i]].append((owner[j], delta, contact))
-        graph[owner[j]].append((owner[i], -delta, contact))
-
-    inverse_z = np.zeros_like(q)
-    lengths = np.zeros(n)
-    metric = np.zeros(n, dtype=bool)
-    components = np.full(n, -1, dtype=int)
-    seen = set()
-    centre = None
-    for i in range(n):
-        if not valid[i] or i in seen or owner[i] != i:
-            continue
-        rel, joints = _relative_scales(graph, i, seen)
-        has_origin = origin is not None and origin.index in rel
-        if has_origin and origin_contact is not None:
-            rel[origin.other] = rel[origin.index]
-            joints.append(origin_contact)
-        ids = list(rel)
-        components[ids] = i
-        measured = known[ids] > 0
-        if not has_origin and not measured.any():
-            continue  # disconnected: there is no observable metric depth
-        inv = q[ids] / np.exp(list(rel.values()))[:, None]
-        if optimize:
-            _close_cycles(inv, ids, joints)
-        if has_origin:
-            value = _interpolate(inv[ids.index(origin.index)], params[0])
-            if value <= 0:
-                raise ValueError("The origin is behind the camera. Check the junctions.")
-
-        locked = has_origin and origin_depth is not None
-        if locked or measured.any():
-            pts = rays[ids] / inv[:, :, None]
-            nominal = np.linalg.norm(pts[:, 1] - pts[:, 0], axis=1)
-            if locked:
-                factor = origin_depth * value
-            elif master in rel and known[master] > 0:
-                factor = known[master] / nominal[ids.index(master)]
-            else:
-                # Eliminate a single absolute scale per component by least
-                # squares in world units. Never transfer scale across gaps.
-                ref = nominal[measured]
-                factor = (ref @ known[ids][measured]) / (ref @ ref)
-            metric[ids] = True
-            lengths[ids] = nominal * factor
-            if measured_groups is not None and measured.sum() >= 2:
-                measured_groups.append(np.asarray(ids)[measured])
-        else:
-            factor = 10.0 * value  # relative preview only
-        inverse_z[ids] = inv / factor
-        if has_origin:
-            centre = -(camera.R.T @ camera.ray(origin.pixel)) * (factor / value)
-    return Reconstruction(camera, lines, inverse_z, lengths, metric, origin, centre, components)
+            anchored = hasattr(value, 'resolve')
+            try:
+                point = offset = None
+                if anchored:
+                    base = _Fit(self, camera, rays, axes, None).solve(planes, failed)
+                    normal, point = value.resolve(base)
+                else:
+                    normal = value(camera) if callable(value) else value
+                normal = np.asarray(normal, dtype=float)
+                norm = np.linalg.norm(normal)
+                if not np.isfinite(norm) or norm < EPS:
+                    raise ValueError("The plane needs a valid normal.")
+                normal = normal / norm
+                if point is not None:
+                    if base.centre is None:
+                        raise ValueError("Set a connected origin to locate the plane.")
+                    z = base.point(self.origin.index, self.origin.pixel)[2]
+                    offset = normal @ (point - base.centre) / z
+                local = anchored or callable(value) or np.count_nonzero(abs(normal) > EPS) > 1
+                planes.append(_Plane(ids, normal, local, offset))
+            except MissingDepth:
+                failed.update(dict.fromkeys(ids, NEEDS_ANCHOR))
+            except ValueError as exc:
+                failed.update(dict.fromkeys(ids, str(exc)))
+        return _Fit(self, camera, rays, axes, observations).solve(planes, failed)
 
 
-def refine(camera, lines, known, origin, calibration_indices, *, focal_locked, centered):
-    """Jointly fit the calibration strokes and scale-independent dimension ratios.
+class _Fit:
+    """Variable projection: eliminate the depth network for one trial camera.
 
-    Two dimensions constrain the camera only if they share a connected depth
-    graph. Eliminate the unknown absolute scale separately for every graph.
+    First close physical junctions exactly. Each such island then has just one
+    unknown scale. Relate these by plane offsets, elevations and lengths, then
+    fit one absolute scale per remaining connected component. A bad dimension
+    can disagree with a junction but cannot pull the two sides of it apart.
     """
-    known = np.asarray(known, dtype=float)
-    if np.count_nonzero(known > 0) < 2:
+
+    def __init__(self, problem, camera, rays, axes, observations):
+        self.p = problem
+        self.camera = camera
+        self.rays = rays
+        self.axes = axes
+        self.observations = observations
+        n = len(rays)
+        self.model = Reconstruction(camera, problem.lines, np.zeros((n, 2)), np.zeros(n),
+                                    np.zeros(n, dtype=bool), problem.origin,
+                                    components=np.full(n, -1, dtype=int))
+        self.local = set()
+        self.graph = [[] for _ in range(n)]
+        self.owner = np.full(n, -1, dtype=int)
+        self.distances = []
+
+    def issue(self, ids, message):
+        for i in ids:
+            self.model.issues.setdefault(i, message)
+
+    def observe(self, kind, ids, error):
+        """Signed relative errors; the camera optimizer works in endpoint pixels."""
+        if self.observations is not None:
+            self.observations.append(((kind, ids), error * min(self.p.weight[i] for i in ids)))
+        if abs(error) > .05:
+            self.issue(ids, f"{kind.title()} conflict. Check the linked lines and dimensions.")
+
+    def link(self, i, j, delta, relation):
+        self.graph[i].append((j, delta, relation))
+        self.graph[j].append((i, -delta, relation))
+
+    def scales(self, start, seen):
+        relative, edges = _relative_scales(self.graph, start, seen)
+        if len(edges) >= len(relative):
+            for i, j, delta, (kind, ids, _) in edges:
+                self.observe(kind, ids, relative[j] - relative[i] - delta)
+        return relative, edges
+
+    def profiles(self, planes, failed):
+        # Along a Manhattan line Z*(ray cross axis) is constant. On a plane
+        # Z*(ray dot normal) is constant instead, even for a local tilted axis.
+        cross = np.cross(self.rays, self.axes)
+        q = np.linalg.norm(cross, axis=2)
+        distinct = np.linalg.norm(self.rays[:, 1] - self.rays[:, 0], axis=1) > EPS
+        valid = distinct & ((cross[:, 0] * cross[:, 1]).sum(axis=1) > EPS ** 2)
+        valid &= q.min(axis=1) > EPS
+        gradients = {}
+        usable = []
+        for plane in planes:
+            if plane.local:
+                self.local.update(plane.ids)
+        for plane in planes:
+            normal = self.camera.R @ plane.normal
+            members = []
+            for i in plane.ids:
+                # Stored Blender rotations are single precision; test tangency
+                # in the labelled world frame, not after a float32 round trip.
+                if i not in self.local and abs(plane.normal[self.p.lines[i][2]]) > EPS:
+                    self.issue((i,), f"Axis does not lie in the {plane.kind.lower()} plane.")
+                    continue
+                d = self.rays[i] @ normal
+                if min(abs(d)) < EPS or d[0] * d[1] <= 0:
+                    self.issue((i,), "The plane meets the horizon. Its depth is unresolved.")
+                    continue
+                if plane.offset is not None and d[0] * plane.offset <= 0:
+                    self.issue((i,), "The anchored plane is behind the camera.")
+                    continue
+                if members and d[0] * members[0][1][0] < 0:
+                    self.issue(plane.ids, "Plane members lie on opposite sides of the horizon.")
+                    continue
+                members.append((i, d))
+                gradients.setdefault(i, []).append(d)
+            if members:
+                usable.append((plane, members))
+        for i, message in failed.items():
+            self.issue((i,), message)
+        for i in self.local.union(failed):
+            if i in gradients:
+                valid[i] = distinct[i]
+            elif i not in self.p.origin_params:
+                valid[i] = False
+        # Shared edges have a single profile, not a separate depth per plane.
+        # Fit a common slope, giving near-edge-on planes less leverage.
+        for i, slopes in gradients.items():
+            if not valid[i]:
+                continue
+            if len(slopes) == 1:
+                q[i] = abs(slopes[0])
+            else:
+                d = np.asarray(slopes)
+                mean = d.mean(axis=1)
+                q[i] = mean @ d / (mean @ mean)
+                for v in d:
+                    error = log((v[0] / q[i, 0]) / (v[1] / q[i, 1]))
+                    self.observe('PLANE', (i,), error)
+                    if abs(error) > .05 and i not in self.p.origin_params:
+                        # Incompatible normals cannot locate a shared edge.
+                        # Do not bridge two components with a fictitious depth.
+                        valid[i] = False
+        return q, valid, usable
+
+    def islands(self, q, valid):
+        for i, t in self.p.origin_params.items():
+            if not valid[i] or _interpolate(q[i], t) <= EPS * max(q[i]):
+                raise ValueError("This corner lies at or beyond a vanishing point.")
+        # Topology precedes the origin and virtual intersections. Round-tripping
+        # the same corner through float properties must not create a depth loop.
+        joints = {}
+        for i, j, a, b in self.p.contacts:
+            if i > j:
+                i, j, a, b = j, i, b, a
+            if i != j:
+                joints.setdefault((i, j), ('JUNCTION', a, b))
+        for kind, ids, _ in self.p.constraints:
+            if kind == 'INTERSECTION':
+                i, j = sorted(ids)
+                if (i, j) in joints:
+                    continue
+                params = intersection(self.p.lines[i], self.p.lines[j])
+                if params is None:
+                    self.issue(ids, "No unique virtual intersection. Check the axes.")
+                else:
+                    joints[i, j] = (kind, *params)
+        for (i, j), (kind, a, b) in joints.items():
+            qi, qj = _interpolate(q[i], a), _interpolate(q[j], b)
+            if kind == 'JUNCTION':
+                gap = _interpolate(self.rays[i], a) - _interpolate(self.rays[j], b)
+                if self.camera.f * np.linalg.norm(gap) > 1.0:
+                    self.issue((i, j), "The selected junction points do not coincide.")
+                    continue
+            if (not valid[i] or not valid[j] or qi <= EPS * max(q[i]) or qj <= EPS * max(q[j])):
+                self.issue((i, j), "The intersection is at or beyond a vanishing point.")
+                continue
+            self.link(i, j, log(qj / qi), (kind, (i, j), (i, j, a, b)))
+
+        islands = {}
+        seen = set()
+        for i in self.p.active:
+            if not valid[i] or i in seen:
+                continue
+            if not self.graph[i]:
+                self.model.inverse_z[i] = q[i]
+                self.owner[i] = i
+                islands[i] = [i]
+                continue
+            rel, edges = self.scales(i, seen)
+            ids = list(rel)
+            inv = q[ids] / np.exp(list(rel.values()))[:, None]
+            if self.p.optimize and len(edges) >= len(ids):
+                _close_cycles(inv, ids, [edge[3][2] for edge in edges])
+            self.model.inverse_z[ids] = inv
+            self.owner[ids] = i
+            islands[i] = ids
+            for j in ids:
+                self.graph[j].clear()
+        return islands
+
+    def relate(self, kind, i, j, a, b):
+        """s_i*a = s_j*b, where s scales all points in a junction island."""
+        if min(abs(a), abs(b)) < EPS or a * b <= 0:
+            self.issue((i, j), f"Cannot resolve {kind.lower()} depth across the horizon.")
+            return
+        u, v = self.owner[i], self.owner[j]
+        delta = log(a / b)
+        if u == v:
+            self.observe(kind, (i, j), delta)
+        else:
+            self.link(u, v, delta, (kind, (i, j), None))
+
+    def planes(self, usable):
+        for plane, members in usable:
+            anchor = None
+            if plane.offset is not None:
+                index = self.p.origin.index
+                anchor = index, plane.offset / _interpolate(self.model.inverse_z[index], self.p.origin_t)
+            for i, d in members:
+                if self.owner[i] < 0:
+                    continue
+                h = (d / self.model.inverse_z[i]).mean()
+                if anchor is None:
+                    anchor = i, h
+                else:
+                    self.relate(plane.kind, anchor[0], i, anchor[1], h)
+
+    def relations(self, points, lengths):
+        for kind, ids, value in self.p.constraints:
+            if kind == 'INTERSECTION':
+                continue
+            if any(self.owner[i] < 0 for i in ids):
+                self.issue(ids, f"Cannot resolve {kind.lower()}. Check the line directions.")
+                continue
+            i = ids[0]
+            for j in ids[1:]:
+                if kind == 'EQUAL':
+                    self.relate(kind, i, j, lengths[i], lengths[j])
+                elif kind == 'LEVEL':
+                    z = self.camera.R[:, 2]
+                    self.relate(kind, i, j, points[i, value[0]] @ z, points[j, value[1]] @ z)
+                else:
+                    self.directions(kind, i, j, value, points, lengths)
+
+    def directions(self, kind, i, j, value, points, lengths):
+        ids = (i, j)
+        first, second = self.p.lines[i], self.p.lines[j]
+        u = (points[i, 1] - points[i, 0]) / lengths[i]
+        v = (points[j, 1] - points[j, 0]) / lengths[j]
+        if kind == 'PERPENDICULAR':
+            self.observe(kind, ids, u @ v)
+            return
+        local = i in self.local or j in self.local
+        if not local and first[2] != second[2]:
+            self.issue(ids, f"{kind.title()} requires parallel directions.")
+            return
+        cross = np.cross(u, v)
+        for error in cross:
+            self.observe(kind, ids, error)
+        if np.linalg.norm(cross) > .1:
+            self.issue(ids, "The two edges are not parallel.")
+            return
+        if local:
+            direction = u + v if u @ v >= 0 else u - v
+            direction /= np.linalg.norm(direction)
+        else:
+            direction = self.axes[i, 0]
+        if kind == 'DISTANCE':
+            self.distances.append((i, j, value, direction))
+        elif kind == 'COLLINEAR':
+            # Parallel lines coincide iff the perpendicular offsets from
+            # the camera coincide, including their sign. A gap needs no click.
+            a = np.cross(points[i].mean(axis=0), direction)
+            b = np.cross(points[j].mean(axis=0), direction)
+            if a @ b <= 0 or any(project(p, line)[1] > _INLIER_PX
+                                 for line, other in ((first, second), (second, first))
+                                 for p in other[:2]):
+                self.issue(ids, "The projected lines are not collinear.")
+                return
+            self.relate(kind, i, j, np.linalg.norm(a), np.linalg.norm(b))
+
+    def solve(self, planes, failed):
+        q, valid, usable = self.profiles(planes, failed)
+        islands = self.islands(q, valid)
+        model = self.model
+        points = np.zeros_like(self.rays)
+        points[valid] = self.rays[valid] / model.inverse_z[valid, :, None]
+        lengths = np.linalg.norm(points[:, 1] - points[:, 0], axis=1)
+        self.planes(usable)
+        self.relations(points, lengths)
+        seen = set()
+        for root, members in islands.items():
+            if root in seen:
+                continue
+            if not self.graph[root]:
+                model.components[members] = root
+                self.measure(members, points, lengths)
+                continue
+            rel, _ = self.scales(root, seen)
+            for i, delta in rel.items():
+                if delta:
+                    factor = exp(delta)
+                    ids = islands[i]
+                    model.inverse_z[ids] /= factor
+                    points[ids] *= factor
+                    lengths[ids] *= factor
+            ids = [i for group in rel for i in islands[group]]
+            model.components[ids] = root
+            self.measure(ids, points, lengths)
+        for i, j, target, direction in self.distances:
+            if model.components[i] == model.components[j]:
+                continue
+            if not model.metric[i] or not model.metric[j]:
+                self.issue((i, j), "Distance needs a shared plane, a junction or two measured depths.")
+                continue
+            distance = np.linalg.norm(np.cross(points[i].mean(axis=0) - points[j].mean(axis=0), direction))
+            self.observe('DISTANCE', (i, j), log(max(distance, EPS) / target))
+        for plane, members in usable:
+            for i, _ in members:
+                if not model.inverse_z[i].any():
+                    self.issue((i,), NEEDS_ANCHOR)
+        for kind, ids, _ in self.p.constraints:
+            if kind in {'EQUAL', 'LEVEL', 'COLLINEAR', 'INTERSECTION'}:
+                for i in ids:
+                    if not model.inverse_z[i].any():
+                        self.issue((i,), NEEDS_ANCHOR)
+        return model
+
+    def measure(self, ids, points, lengths):
+        p, model = self.p, self.model
+        has_origin = p.origin is not None and p.origin.index in ids
+        if has_origin:
+            inv = _interpolate(model.inverse_z[p.origin.index], p.origin_t)
+            if inv <= 0:
+                raise ValueError("The origin is behind the camera. Check the junctions.")
+        refs = [('LENGTH', (i,), lengths[i], p.known[i]) for i in ids if p.known[i] > 0]
+        for i, j, target, direction in self.distances:
+            if i in ids and j in ids:
+                offset = points[i].mean(axis=0) - points[j].mean(axis=0)
+                distance = np.linalg.norm(np.cross(offset, direction))
+                if distance < EPS:
+                    self.issue((i, j), "Coincident lines cannot define a positive distance.")
+                else:
+                    refs.append(('DISTANCE', (i, j), distance, target))
+        locked = has_origin and p.origin_depth is not None
+        if not has_origin and not refs:
+            model.inverse_z[ids] = 0
+            return
+        if locked:
+            factor = p.origin_depth * inv
+        elif p.master in ids and p.known[p.master] > 0:
+            factor = p.known[p.master] / lengths[p.master]
+        elif refs:
+            # Eliminate the remaining absolute scale by least squares in world units.
+            factor = sum(a * b for _, _, a, b in refs) / sum(a * a for _, _, a, _ in refs)
+        else:
+            factor = 10.0 * inv  # relative preview only
+        if locked or refs:
+            model.metric[ids] = True
+            model.lengths[ids] = lengths[ids] * factor
+            if locked or len(refs) > 1:
+                for kind, members, a, b in refs:
+                    self.observe(kind, members, log(a * factor / b))
+        model.inverse_z[ids] /= factor
+        if self.distances:
+            points[ids] *= factor
+        if has_origin:
+            model.centre = -(self.camera.R.T @ self.camera.ray(p.origin.pixel)) * (factor / inv)
+
+
+def reconstruct(lines, known, camera, origin=None, *, master=-1, origin_depth=None, optimize=True,
+                constraints=(), disabled=(), junctions=None):
+    """Recover indexed depths; explicit junctions replace legacy automatic contacts."""
+    return _Problem(lines, known, origin, master, origin_depth, optimize,
+                    constraints, disabled, junctions).solve(camera)
+
+
+def refine(camera, lines, known, origin, calibration_indices, *, focal_locked, centered,
+           constraints=(), disabled=(), junctions=None, master=-1, origin_depth=None):
+    """Jointly minimize optical, junction, geometric and metric errors.
+
+    Eliminate network depths afresh for each camera. Even with no dimensions,
+    a cycle (e.g. two joined edges declared equal) constrains the perspective.
+    """
+    problem = _Problem(lines, known, origin, master, origin_depth, True,
+                       constraints, disabled, junctions)
+    indices = [i for i in calibration_indices if i not in disabled]
+    if not indices:
         return camera
-    contacts = _contacts(lines)
-    groups = []
-    _reconstruct(lines, known, camera, origin, contacts, measured_groups=groups)
-    if not groups:
+    # Unlinked optical guides carry no relative depth information. Avoid
+    # reconstructing each one for every finite-difference perturbation.
+    involved = set(problem.origin_params)
+    for i, j, _, _ in problem.contacts:
+        involved.update((i, j))
+    for _, ids, _ in problem.constraints:
+        involved.update(ids)
+    for ids, _ in problem.planes + problem.anchored:
+        involved.update(ids)
+    if not involved:
         return camera
-    guides = _line_data([lines[i] for i in calibration_indices])
-    ids = np.concatenate(groups)
-    # Convert relative length error to endpoint pixels. Cap the leverage of
-    # a very long reference: the real dimension can also be imprecise.
-    weights = np.array([min(150.0, 0.5 * hypot(lines[i][1][0] - lines[i][0][0],
-                                              lines[i][1][1] - lines[i][0][1])) for i in ids])
+    problem.active = [i for i in problem.active if i in involved or problem.known[i] > 0]
+    initial = []
+    problem.solve(camera, initial)
+    if not initial:
+        return camera
+    keys = [key for key, _ in initial]
 
     def dimensions(trial):
+        observations = []
         try:
-            model = _reconstruct(lines, known, trial, origin, contacts)
-        except ValueError:  # a trial may pass a VP or put a corner behind the camera
+            problem.solve(trial, observations)
+        except ValueError:
             return None
-        lengths = model.lengths[ids]
-        if np.any(lengths <= 0):
+        # Never compare different objectives when a trial crosses a horizon.
+        if keys != [key for key, _ in observations]:
             return None
-        ratios = np.log(lengths / known[ids])
-        start = 0
-        for group in groups:
-            end = start + len(group)
-            ratios[start:end] -= ratios[start:end].mean()
-            start = end
-        return ratios * weights
+        return np.asarray([value for _, value in observations])
 
+    guides = _line_data([lines[i] for i in indices])
     columns = _columns(focal_locked, centered or camera.n_vps < 3)
     return _finish(camera, guides, columns, True, dimensions)

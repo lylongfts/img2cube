@@ -1,9 +1,9 @@
 schema_version = "1.0.0"
 
 id = "img2cube"
-version = "1.1.0"
+version = "1.2.4"
 name = "img2cube"
-tagline = "Match a camera to photo edges and build measured surfaces"
+tagline = "Match a photo using linked edges, planes and real dimensions"
 maintainer = "Long Live The Cube <lylongfts@users.noreply.github.com>"
 type = "add-on"
 
@@ -32,5 +32,5 @@ wheels = [
 ]
 
 [build]
-paths_exclude_pattern = ["__pycache__/", "/.git/", "/.gitignore", "/*.zip", "/tools/", "/tests/", "/dist/"]
+paths_exclude_pattern = ["__pycache__/", "/.git", "/.git/", "/.gitignore", "/*.zip", "/tools/", "/tests/", "/dist/"]
 

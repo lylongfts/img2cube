@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""The same photo workflow in the Image Editor and matched 3D camera."""
+"""The same contextual N-panel in Image Editor and matched Camera View."""
+
+from textwrap import wrap
 
 import bpy
-from bpy.types import Panel, UIList
-from . import editing, operators, references, surfaces, vision
+from bpy.types import Panel
+
+from . import draw, editing, matching, operators, references, relations, surfaces, topology, vision
 from .properties import active_image, format_length
 
 
@@ -14,163 +17,231 @@ def _section(layout, key, title, icon, closed=False):
 
 
 def _message(layout, text, icon='INFO'):
-    # Keep important feedback visible even in the narrow default sidebar.
-    line = ''
-    for word in text.split():
-        if len(line) + len(word) > 30:
-            layout.label(text=line, icon=icon)
-            icon, line = 'BLANK1', ''
-        line += (' ' if line else '') + word
-    if line:
+    for line in wrap(text, 31):
         layout.label(text=line, icon=icon)
+        icon = 'BLANK1'
+
+
+def _action(row, action, text, icon='NONE', *, index=-1, depress=False):
+    op = row.operator('img2cube.selection', text=text, icon=icon, depress=depress)
+    op.action, op.index = action, index
+    return op
 
 
 def _photo(layout, context, p):
-    camera = context.space_data.type == 'VIEW_3D'
     ready = active_image(context) and p.camera_obj is not None
-    if camera:
-        layout.template_ID(p, 'pick_image', open='image.open')
-    elif not context.space_data.image:
-        layout.operator('image.open', text='Open photo', icon='FILE_FOLDER')
-    if not ready or (camera and p.pick_image != p.source_image):
-        layout.operator('img2cube.setup', icon='IMAGE_DATA')
-    else:
-        layout.label(text=f'{p.source_image.name}  ·  {p.image_width} × {p.image_height}', icon='IMAGE_DATA')
-    row = layout.row(align=True)
-    row.enabled = not p.tool
-    row.operator('img2cube.workspace', text='Image', icon='IMAGE').mode = 'IMAGE'
-    sub = row.row(align=True)
-    sub.enabled = bool(p.source_image and p.camera_obj)
-    sub.operator('img2cube.workspace', text='Camera', icon='CAMERA_DATA').mode = 'CAMERA'
-    sub.operator('img2cube.workspace', text='Dual', icon='SPLIT_VERTICAL').mode = 'DUAL'
-    if not ready:
-        if p.source_image:
-            _message(layout, 'Open the reference in Image or Camera view to edit it.')
-        elif p.image_name:
-            _message(layout, f'Use {p.image_name} again to retain the original lines, then solve.')
+    photo = layout.column(align=True)
+    photo.enabled = not p.tool
+    photo.template_ID(p, 'pick_image', open='img2cube.open_photo')
+    space = context.space_data
+    if p.pick_image and p.pick_image != p.source_image:
+        photo.operator('img2cube.setup', text='Switch photo…', icon='FILE_REFRESH')
         return False
-    if p.tool:
-        banner = layout.box()
-        banner.label(text=editing.TOOLS.get(p.tool, p.tool), icon='REC')
-        banner.label(text='Tab: cycle   Alt: zoom   Shift: free')
-        banner.label(text='Esc or right-click to finish')
-    return True
+    if not ready and space.type == 'IMAGE_EDITOR' and space.image:
+        photo.operator('img2cube.setup', text='Use open image', icon='IMAGE_DATA')
+    if not p.source_image:
+        if p.image_name:
+            _message(layout, f'Choose {p.image_name} to keep your guides.')
+        return False
+    row = photo.row(align=True)
+    for mode, label, icon in (('IMAGE', 'Image', 'IMAGE'), ('CAMERA', 'Camera', 'CAMERA_DATA'),
+                              ('DUAL', 'Dual', 'SPLIT_VERTICAL')):
+        row.operator('img2cube.workspace', text=label, icon=icon).mode = mode
+    if not ready:
+        if not p.camera_obj or tuple(p.source_image.size) != (p.image_width, p.image_height):
+            photo.operator('img2cube.setup', text='Rebind photo', icon='FILE_REFRESH')
+        _message(layout, 'Use Image or Camera to edit the photo.')
+    return ready
 
 
-def _analysis(layout, p):
-    data = vision.get(p.source_image)
-    row = layout.row(align=True)
-    row.operator('img2cube.analyze_image', text='Analyze Image' if data is None else 'Analyze again',
-                 icon='VIEWZOOM')
-    row.prop(p, 'show_detected', icon='HIDE_OFF' if p.show_detected else 'HIDE_ON', text='Edges', toggle=True)
-    if data is not None:
-        layout.label(text=f'{len(data.lines)} edges · {len(data.corners)} corners · {len(data.quads)} planes')
-    body = _section(layout, 'snapping', 'Snap settings', 'SNAP_ON', True)
-    if body is not None:
-        body.prop(p, 'sensitivity', slider=True)
-        body.prop(p, 'snap_radius')
-        body.prop(p, 'smart_snap')
-        body.prop(p, 'magnetic')
-        body.prop(p, 'snap_types', expand=True)
+def _counts(layout, p, excluded=()):
+    counts = matching.calibration_counts(p)
+    omitted = [0, 0, 0]
+    for i in excluded:
+        omitted[p.segments[i].axis] += 1
+    labels = (f'{axis}: {n-k}/{n}' if k else f'{axis}: {n}' for axis, n, k in zip('XYZ', counts, omitted))
+    layout.label(text='     '.join(labels), icon='CAMERA_DATA')
 
 
-class IMG2CUBE_UL_lines(UIList):
-    def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
-        row = layout.row(align=True)
-        status = 'ERROR' if item.outlier else ('CAMERA_DATA' if item.calibration else 'DRIVER_DISTANCE')
-        row.label(text=f'{"XYZ"[item.axis]}  #{index+1}', icon=status)
-        measured = format_length(context.scene, item.known_length) if item.known_length else 'Length'
-        op = row.operator('img2cube.set_segment_length', text=measured, emboss=False,
-                          icon='CHECKMARK' if item.check_only else 'GREASEPENCIL')
-        op.index = index
-        op = row.operator('img2cube.remove_segment', text='', emboss=False, icon='X')
-        op.index = index
-
-
-def _lines(layout, p):
-    layout.row(align=True).prop(p, 'draw_mode', expand=True)
-    row = layout.row(align=True)
-    row.enabled = not p.camera_locked
-    row.prop(p, 'role', expand=True)
+def _lines(layout, p, ids):
     layout.row(align=True).prop(p, 'active_axis', expand=True)
     row = layout.row(align=True)
-    drawing = p.tool in {'DRAW', 'AUTO'}
-    text = 'Stop' if drawing else ('Pick edge' if p.draw_mode == 'AUTO' else 'Draw')
-    row.operator('img2cube.draw_lines', text=text, icon='PAUSE' if drawing else 'GREASEPENCIL', depress=drawing)
-    row.operator('img2cube.pick_tool', text='Edit', icon='EDITMODE_HLT', depress=p.tool == 'EDIT').mode = 'EDIT'
-    row.operator('img2cube.pick_segment', text='Select', icon='RESTRICT_SELECT_OFF', depress=p.tool == 'SELECT')
+    row.scale_y = 1.25
+    drawing = p.tool == 'DRAW'
+    row.operator('img2cube.draw_lines', text='Done (Enter)' if drawing else 'Draw',
+                 icon='CHECKMARK' if drawing else 'GREASEPENCIL', depress=drawing)
+    selecting = p.tool == 'SELECT'
+    row.operator('img2cube.pick_segment', text='Done (Enter)' if selecting else 'Select',
+                 icon='CHECKMARK' if selecting else 'RESTRICT_SELECT_OFF', depress=selecting)
+    row = layout.row(align=True)
+    row.prop(p, 'smart_snap', text='Smart Snap', toggle=True, icon='SNAP_ON' if p.smart_snap else 'SNAP_OFF')
+    if operators.capturing(p):
+        if p.camera_locked or p.role == 'CONSTRUCTION':
+            layout.label(text=f'{len(p.segments)} lines', icon='CURVE_PATH')
+        else:
+            _counts(layout, p)
+        return
+    if selecting:
+        _message(layout, 'Click an edge or a line. Shift adds · B box select.')
+    elif p.tool and p.tool not in {'JUNCTION', 'ORIGIN'}:
+        _message(layout, editing.TOOLS.get(p.tool, p.tool) + ' • Esc ends')
+    if p.isolate or any(s.hidden for s in p.segments):
+        _action(layout, 'SHOW', 'Show all lines', 'HIDE_OFF')
+    if not ids:
+        if not p.segments and not p.tool:
+            _message(layout, 'Select an edge on the photo or draw a line.')
+        return
+    box = layout.box().column(align=True)
+    active = p.selected_segment
+    s = p.segments[active]
+    if len(ids) == 1:
+        row = box.row(align=True)
+        row.label(text=f'Line #{active+1} · {"XYZ"[s.axis]}', icon='ERROR' if s.issue else 'CURVE_PATH')
+        if s.disabled:
+            row.label(text='Disabled')
+        elif s.error_px >= 0:
+            row.label(text=f'{s.error_px:.2f} px')
+        if s.issue:
+            _message(box, s.issue, 'ERROR')
+        elif s.excluded:
+            box.label(text='Excluded · edit to retry', icon='KEYTYPE_KEYFRAME_VEC')
+        if not s.disabled:
+            row = box.row(align=True)
+            row.enabled = not (s.calibration and p.camera_locked)
+            for axis, name in enumerate('XYZ'):
+                _action(row, 'AXIS', name, depress=s.axis == axis).axis = axis
+            box.prop(s, 'known_length', text='Length')
+            if s.known_length:
+                row = box.row(align=True)
+                row.prop(s, 'check_only', text='Check only')
+                sub = row.row(align=True)
+                sub.enabled = not (p.scale_locked or s.check_only)
+                op = sub.operator('img2cube.line_action', text='Master', icon='PINNED', depress=p.master_index == active)
+                op.action, op.index = 'MASTER', active
+    else:
+        box.label(text=f'{len(ids)} lines selected', icon='RESTRICT_SELECT_OFF')
+    row = box.row(align=True)
+    enable = all(p.segments[i].disabled for i in ids)
+    _action(row, 'DISABLE', 'Enable' if enable else 'Disable', 'CHECKBOX_DEHLT' if enable else 'CHECKBOX_HLT')
+    _action(row, 'ISOLATE', 'Isolate', depress=p.isolate)
+    _action(row, 'HIDE', '', 'HIDE_ON')
+    _action(row, 'DELETE', '', 'TRASH')
+    if any(p.segments[i].has_original for i in ids):
+        _action(box, 'RESTORE', 'Restore original', 'LOOP_BACK')
+
+
+def _geometry(layout, context, p, ids):
+    def picker(row, mode, text, icon):
+        active = p.tool == mode
+        row.operator('img2cube.pick_tool', text='Cancel' if active else text,
+                     icon='X' if active else icon, depress=active).mode = mode
+
+    enabled = not any(p.segments[i].disabled for i in ids)
+    grid = layout.column(align=True)
+    grid.scale_y = 1.15
+    row = grid.row(align=True)
+    if p.tool != 'PAIR' and enabled and len(ids) >= 2 and surfaces.shared_plane(p, ids) is None:
+        quick = row.row(align=True)
+        quick.operator_context = 'EXEC_DEFAULT'
+        quick.operator('img2cube.line_plane', text='Same Plane', icon='MESH_PLANE').action = 'CREATE'
+    else:
+        picker(row, 'PAIR', 'Same Plane', 'MESH_PLANE')
+    sub = row.row(align=True)
+    sub.enabled = len(p.segments) >= 2 or p.tool == 'JUNCTION'
+    picker(sub, 'JUNCTION', 'Junction', 'SNAP_VERTEX')
+    row = grid.row(align=True)
+    picker(row, 'PARALLEL', 'Parallel', 'LINKED')
+    sub = row.row(align=True)
+    sub.enabled = p.solved and not p.stale and not p.scale_locked
+    origin = 'Move Origin' if p.origin_set else 'Set Origin'
+    active = p.tool == 'ORIGIN'
+    sub.operator('img2cube.set_origin', text='Cancel' if active else origin,
+                 icon='X' if active else 'PIVOT_CURSOR', depress=active)
+    if p.tool in {'PAIR', 'PARALLEL'}:
+        if draw.preview.get('first_face'):
+            step = '2/2 · Pick second plane'
+        elif draw.preview.get('pair'):
+            step = '2/2 · Pick second edge'
+        else:
+            step = '1/2 · Pick edge or plane' if p.tool == 'PARALLEL' else '1/2 · Pick first edge'
+        layout.label(text=step, icon='RESTRICT_SELECT_OFF')
+        return
+    if p.tool in {'JUNCTION', 'ORIGIN'}:
+        layout.label(text=editing.TOOLS[p.tool], icon='SNAP_VERTEX')
+        return
+    junctions = sum(1 for _ in topology.junction_points(p))
+    planes = len(p.surfaces)
+    layout.label(text=f'{planes} plane{"s" if planes != 1 else ""}  ·  '
+                      f'{junctions} junction{"s" if junctions != 1 else ""}  ·  {int(p.origin_set)} origin')
+    if enabled and not operators.capturing(p):
+        if ids and p.surfaces:
+            surfaces.selection_panel(layout, context)
+        relations.panel(layout, context, ids)
+
+
+def _review(layout, p, issues, excluded):
+    if p.preview_fix:
+        box = layout.box().column(align=True)
+        affected = [i for i, s in enumerate(p.segments) if s.fixable]
+        box.label(text=f'Preview · {len(affected)} affected', icon='VIEWZOOM')
+        for i in affected:
+            s = p.segments[i]
+            if s.axis != s.proposal_axis:
+                box.label(text=f'#{i+1}: {"XYZ"[s.axis]} → {"XYZ"[s.proposal_axis]}')
+        row = box.row(align=True)
+        _action(row, 'APPLY', 'Apply fix', 'CHECKMARK')
+        _action(row, 'CANCEL', 'Discard', 'X')
+        return
+    if issues:
+        row = layout.row(align=True)
+        _action(row, 'REVIEW', f'Review ({len(issues)})', 'ERROR')
+        if any(p.segments[i].outlier and (p.segments[i].error_px >= 0 or p.segments[i].suggested_axis >= 0)
+               for i in issues):
+            _action(row, 'PREVIEW', 'Preview fix', 'VIEWZOOM')
+        for i in sorted(issues, key=lambda k: p.segments[k].error_px, reverse=True):
+            s = p.segments[i]
+            err = f' · {s.error_px:.1f}px' if s.error_px >= 0 else ''
+            axis = f' → {"XYZ"[s.suggested_axis]}' if s.suggested_axis >= 0 else ''
+            row = layout.row(align=True)
+            _action(row, 'REVIEW', f'#{i+1} {"XYZ"[s.axis]}{axis}{err}', 'RESTRICT_SELECT_OFF', index=i)
+            _action(row, 'DISABLE', 'Disable', index=i)
+    if excluded:
+        layout.label(text='Excluded · edit to retry', icon='KEYTYPE_KEYFRAME_VEC')
+        for i in sorted(excluded, key=lambda k: p.segments[k].error_px, reverse=True):
+            s = p.segments[i]
+            row = layout.row(align=True)
+            _action(row, 'REVIEW', f'#{i+1} {"XYZ"[s.axis]} · {s.error_px:.1f}px', index=i)
+            if not p.camera_locked:
+                _action(row, 'PREVIEW', 'Preview fix', 'VIEWZOOM', index=i)
+
+
+def _camera(layout, context, p):
     if not p.segments:
-        _message(layout, 'Use at least two spaced lines on each of two axes. X / Y / Z switches axes.')
         return
-    layout.template_list('IMG2CUBE_UL_lines', '', p, 'segments', p, 'selected_segment',
-                         rows=min(4, len(p.segments)))
-    if 0 <= p.selected_segment < len(p.segments):
-        i = p.selected_segment
-        s = p.segments[i]
-        col = layout.column(align=True)
-        row = col.row(align=True)
-        row.enabled = not p.camera_locked
-        action = row.operator('img2cube.line_action', text='Calibration line' if s.calibration else 'Construction line',
-                              icon='CAMERA_DATA' if s.calibration else 'DRIVER_DISTANCE', depress=s.calibration)
-        action.action, action.index = 'ROLE', i
-        if s.calibration and p.solved:
-            row.label(text=f'{s.error_px:.2f} px', icon='ERROR' if s.outlier else 'NONE')
-        col.prop(s, 'known_length', text=f'{"XYZ"[s.axis]} #{i+1} length')
-        if s.known_length:
-            row = col.row(align=True)
-            row.prop(s, 'check_only', text='Check only')
-            lock = row.row()
-            lock.enabled = not (p.scale_locked or s.check_only)
-            op = lock.operator('img2cube.line_action', text='Master', icon='PINNED', depress=p.master_index == i)
-            op.action, op.index = 'MASTER', i
-    layout.operator('img2cube.clear_axis', text=f'Clear {"XYZ"[int(p.active_axis)]} lines', icon='TRASH')
-
-
-def _camera(layout, p):
-    counts = [0, 0, 0]
-    for s in p.segments:
-        if s.calibration:
-            counts[s.axis] += 1
-    layout.label(text='Calibration: ' + '    '.join(f'{axis}: {n}' for axis, n in zip('XYZ', counts)))
-    options = layout.column(align=True)
-    options.enabled = not p.camera_locked
-    row = options.row(align=True)
-    row.prop(p, 'centered')
-    row.prop(p, 'live_solve')
-    row = options.row(align=True)
-    row.prop(p, 'use_focal', text='Manual lens')
-    if p.use_focal:
-        row.prop(p, 'focal_mm', text='mm')
-    row = options.row(align=True)
-    row.operator('img2cube.solve', text='Solve camera', icon='PLAY')
-    optimize = row.row(align=True)
-    optimize.enabled = not p.scale_locked
-    optimize.operator('img2cube.solve', text='Optimize', icon='MODIFIER').optimize = True
+    issues, excluded = [], []
+    for i, s in enumerate(p.segments):
+        if s.disabled:
+            continue
+        if s.issue:
+            issues.append(i)
+        elif s.excluded:
+            excluded.append(i)
+    if p.stale:
+        layout.label(text='Last valid camera · not updated', icon='LOCKED')
+    elif p.solved:
+        layout.label(text=f'Matched · {p.camera_obj.data.lens:.1f} mm · {p.solve_residual_px:.2f} px',
+                     icon='LOCKED' if p.camera_locked else 'CHECKMARK')
+    _counts(layout, p, excluded)
     if p.message:
-        _message(layout, p.message, 'ERROR')
-    if not p.solved:
-        if p.scale_locked:
-            layout.operator('img2cube.lock', text='Unlock scale', icon='LOCKED').scale = True
+        _message(layout, p.message, 'ERROR' if issues else 'INFO')
+    elif not p.solved and not issues:
+        _message(layout, 'Use two spaced lines on each of two axes.')
+    _review(layout, p, issues, excluded)
+    if not p.camera_locked and (not p.live_solve or p.stale or issues):
+        layout.operator('img2cube.solve', text='Solve again' if p.solved or issues else 'Solve camera',
+                        icon='FILE_REFRESH' if p.solved or issues else 'PLAY')
+    if p.stale or not p.solved or not p.origin_set:
         return
-    layout.label(text=f'{p.solved_n_vps} VPs · {p.camera_obj.data.lens:.2f} mm · {p.solve_residual_px:.2f} px')
-    outliers = sum(s.outlier for s in p.segments)
-    if outliers:
-        _message(layout, f'{outliers} outlier(s). Inspect highlighted lines before using depth.', 'ERROR')
-    elif p.solved_n_vps < 3 and not p.centered:
-        _message(layout, 'Photo centre assumed. Check cropped images.')
-    elif max(counts) <= 2:
-        _message(layout, 'Add another guide or check an independent length.')
-    layout.operator('img2cube.lock', text='Unlock camera' if p.camera_locked else 'Lock camera',
-                    icon='LOCKED' if p.camera_locked else 'UNLOCKED', depress=p.camera_locked)
-    row = layout.row()
-    row.enabled = not p.scale_locked
-    row.operator('img2cube.set_origin', text='Move origin' if p.origin_set else 'Set origin',
-                 icon='PIVOT_CURSOR', depress=p.tool == 'ORIGIN')
-    if not p.origin_set:
-        _message(layout, 'Choose a floor corner where two real edges meet, not a visual crossing.')
-
-
-def _scale(layout, context, p):
     try:
         model = operators.reconstruction(p)
     except ValueError as exc:
@@ -178,32 +249,65 @@ def _scale(layout, context, p):
         return
     metric = model.metric[p.origin_seg_a]
     if not metric:
-        _message(layout, 'Relative only. Measure a connected line, floor span or furniture item.')
+        _message(layout, 'Relative depth. Give a connected line a length or use a furniture reference.')
     else:
-        layout.label(text='Metric depth at origin', icon='CHECKMARK')
-        missing = sum(not ok for ok in model.metric)
-        if missing:
-            _message(layout, f'{missing} line(s) without scale. Connect or measure them.')
+        layout.label(text='Origin at metric scale', icon='CHECKMARK')
     for i, s in enumerate(p.segments):
-        if not s.known_length:
-            continue
-        if not model.metric[i]:
-            layout.label(text=f'#{i+1}: no usable depth', icon='ERROR')
+        if not (s.known_length and model.metric[i]):
             continue
         error = 100 * (model.lengths[i] / s.known_length - 1)
         if s.check_only or abs(error) > 2:
-            text = f'#{i+1} fit: {format_length(context.scene, model.lengths[i])} ({error:+.1f}%)'
+            text = f'#{i+1}: {format_length(context.scene, model.lengths[i])} ({error:+.1f}%)'
             layout.label(text=text, icon='ERROR' if abs(error) > 2 else 'CHECKMARK')
-    row = layout.row(align=True)
-    row.enabled = bool(metric)
-    row.operator('img2cube.lock', text='Unlock scale' if p.scale_locked else 'Lock scale',
-                 icon='LOCKED' if p.scale_locked else 'UNLOCKED', depress=p.scale_locked).scale = True
     layout.prop(p, 'show_dimensions')
-    layout.operator('img2cube.add_snap_points', icon='OUTLINER_OB_EMPTY', depress=p.tool == 'SNAP')
-    if p.snaps:
-        if any(not s.valid for s in p.snaps):
-            _message(layout, 'Some points lost their depth binding.', 'ERROR')
-        layout.operator('img2cube.clear_snap_points', text=f'Clear points ({len(p.snaps)})', icon='TRASH')
+
+
+def _advanced(layout, p):
+    row = layout.row(align=True)
+    row.operator('img2cube.analyze_image', text='Analyze again' if vision.get(p.source_image) else 'Analyze', icon='VIEWZOOM')
+    row.prop(p, 'show_detected', text='Keep edges', toggle=True)
+    if operators.selected(p):
+        layout.operator('img2cube.line_plane', text='Plane options…', icon='MESH_PLANE').action = 'CREATE'
+    layout.prop(p, 'sensitivity', slider=True)
+    layout.prop(p, 'snap_radius')
+    layout.prop(p, 'magnetic')
+    layout.prop(p, 'snap_types', expand=True)
+    row = layout.row(align=True)
+    row.prop_enum(p, 'draw_mode', 'MANUAL')
+    row.prop_enum(p, 'draw_mode', 'ASSISTED')
+    row = layout.row(align=True)
+    row.enabled = not p.camera_locked
+    row.prop(p, 'role', expand=True)
+    col = layout.column(align=True)
+    col.enabled = not p.camera_locked
+    col.prop(p, 'live_solve')
+    col.prop(p, 'auto_exclude')
+    col.prop(p, 'centered')
+    col.prop(p, 'use_focal')
+    if p.use_focal:
+        col.prop(p, 'focal_mm')
+    col.operator('img2cube.solve', text='Solve camera', icon='PLAY')
+    if p.solved:
+        row = layout.row(align=True)
+        row.operator('img2cube.lock', text='Camera', icon='LOCKED' if p.camera_locked else 'UNLOCKED',
+                     depress=p.camera_locked)
+        row.operator('img2cube.lock', text='Scale', icon='LOCKED' if p.scale_locked else 'UNLOCKED',
+                     depress=p.scale_locked).scale = True
+    if p.segments:
+        layout.prop(p, 'show_lines', text=f'All lines ({len(p.segments)})', emboss=False,
+                    icon='TRIA_DOWN' if p.show_lines else 'TRIA_RIGHT')
+        if p.show_lines:
+            for i, s in enumerate(p.segments):
+                row = layout.row(align=True)
+                tag = 'Off' if s.disabled else ('Guide' if s.calibration else 'Build')
+                if s.excluded and not s.disabled:
+                    tag = 'Excluded'
+                _action(row, 'REVIEW', f'#{i+1} {"XYZ"[s.axis]} · {tag}', index=i, depress=s.selected)
+                op = row.operator('img2cube.line_action', text='', icon='CAMERA_DATA', depress=s.calibration)
+                op.action, op.index = 'ROLE', i
+                _action(row, 'DISABLE', '', 'CHECKBOX_DEHLT' if s.disabled else 'CHECKBOX_HLT', index=i)
+                _action(row, 'DELETE', '', 'X', index=i)
+            layout.operator('img2cube.clear_axis', text=f'Clear {"XYZ"[int(p.active_axis)]} lines', icon='TRASH')
 
 
 class _Sidebar:
@@ -216,24 +320,38 @@ class _Sidebar:
         p = context.scene.img2cube
         if not _photo(layout, context, p):
             return
-        _analysis(layout, p)
-        body = _section(layout, 'lines', '1. Draw & measure', 'GREASEPENCIL')
+        ids = operators.selected(p)
+        body = _section(layout, 'lines', 'Lines', 'GREASEPENCIL')
         if body is not None:
-            _lines(body, p)
-        body = _section(layout, 'solve', '2. Camera & origin', 'CAMERA_DATA')
+            _lines(body, p, ids)
+        body = _section(layout, 'geometry', 'Geometry', 'MESH_DATA')
         if body is not None:
-            _camera(body, p)
-        if not (p.solved and p.origin_set):
+            _geometry(body, context, p, ids)
+        if operators.capturing(p):
             return
-        body = _section(layout, 'scale', '3. Scale & points', 'DRIVER_DISTANCE')
+        if p.segments:
+            body = _section(layout, 'solve', 'Camera', 'CAMERA_DATA')
+            if body is not None:
+                _camera(body, context, p)
+        if p.surfaces or (p.solved and p.origin_set and not p.stale):
+            body = _section(layout, 'planes', 'Planes', 'MESH_PLANE')
+            if body is not None:
+                surfaces.panel(body, context)
+        if p.solved and p.origin_set and not p.stale:
+            body = _section(layout, 'create', 'Create', 'ADD', True)
+            if body is not None:
+                body.operator('img2cube.add_snap_points', icon='OUTLINER_OB_EMPTY', depress=p.tool == 'SNAP')
+                if p.snaps:
+                    if any(not s.valid for s in p.snaps):
+                        _message(body, 'Some points lost their depth binding.', 'ERROR')
+                    body.operator('img2cube.clear_snap_points', text=f'Clear points ({len(p.snaps)})', icon='TRASH')
+                surfaces.create_panel(body, context)
+                sub = _section(body, 'furniture', 'Furniture reference', 'MESH_CUBE', True)
+                if sub is not None:
+                    references.panel(sub, context)
+        body = _section(layout, 'advanced', 'Advanced', 'PREFERENCES', True)
         if body is not None:
-            _scale(body, context, p)
-        body = _section(layout, 'furniture', 'Furniture reference', 'MESH_CUBE', True)
-        if body is not None:
-            references.panel(body, context)
-        body = _section(layout, 'planes', '4. Surfaces & placement', 'MESH_PLANE')
-        if body is not None:
-            surfaces.panel(body, context)
+            _advanced(body, p)
 
 
 class IMG2CUBE_PT_main(_Sidebar, Panel):
@@ -244,7 +362,7 @@ class IMG2CUBE_PT_camera(_Sidebar, Panel):
     bl_space_type = 'VIEW_3D'
 
 
-CLASSES = (IMG2CUBE_UL_lines, IMG2CUBE_PT_main, IMG2CUBE_PT_camera)
+CLASSES = IMG2CUBE_PT_main, IMG2CUBE_PT_camera
 
 
 def register():

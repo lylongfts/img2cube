@@ -2,7 +2,7 @@
 """Photo overlays shared by the Image Editor and the matched camera view."""
 
 from functools import lru_cache
-from math import inf
+from math import hypot, inf
 
 import blf
 import bpy
@@ -10,6 +10,7 @@ import gpu
 from gpu_extras.batch import batch_for_shader
 from mathutils import Vector
 
+from . import operators as ops, surfaces, topology
 from .properties import AXIS_COLORS, format_length
 from .viewport import IMG2CUBE_OT_workspace, cancel_framing, mapping
 
@@ -17,20 +18,28 @@ _handles = []
 preview = {}
 
 
-@bpy.app.handlers.persistent
-def _reset(_file):
+def reset_preview():
     preview.clear()
     preview.update(active=False, mode='', p1=None, p2=None, axis=0, target=None,
-                   label='', cursor=None, magnify=False, path=[], highlight=None, area=0)
+                   label='', cursor=None, magnify=False, path=(), highlight=None, area=0,
+                   guide=None, warning='', box=None, branches=(), crossing=(), face=(), first_face=())
+
+
+@bpy.app.handlers.persistent
+def _reset(_file):
+    reset_preview()
     cancel_framing()
 
 
 _CYAN = (0.1, 0.9, 1.0, 1.0)
 _GOLD = (1.0, 0.9, 0.18, 1.0)
-_ERROR = (1.0, 0.38, 0.16, 1.0)
+_ERROR = (1.0, 0.18, 0.12, 1.0)
+_EXCLUDED = (1.0, 0.51, 0.08, 1.0)
 _WHITE = (1.0, 1.0, 1.0, 1.0)
 _DARK = (0.015, 0.02, 0.03, 0.87)
 _VIOLET = (0.84, 0.62, 1.0, 1.0)
+_FIX = (0.28, 1.0, 0.68, 1.0)
+_DISABLED = (0.72, 0.74, 0.8, 0.7)
 
 
 def _alpha(color, opacity):
@@ -82,6 +91,20 @@ class _Overlay:
         if a != b:
             self._add(layer, width, color, ((*a, 0.0), (*b, 0.0)))
 
+    def dashed(self, a, b, color, width, layer):
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        length = hypot(dx, dy)
+        if not length:
+            return
+        # Bound the batch even when zoomed deep into a high-resolution image.
+        step = max(13 * self.ui, length / 512)
+        t = 0
+        while t < length:
+            u, v = t / length, min(t + step * 0.62, length) / length
+            self.line((a[0] + u*dx, a[1] + u*dy), (a[0] + v*dx, a[1] + v*dy),
+                      color, width, layer)
+            t += step
+
     def loop(self, points, color, width=1, layer=0):
         for i, point in enumerate(points):
             self.line(points[i - 1], point, color, width, layer)
@@ -92,8 +115,13 @@ class _Overlay:
             self.line(self.screen(ext[0]), self.screen(ext[1]), _alpha(color, 0.32))
 
     def fill(self, corners, color, layer=0):
-        a, b, c, d = corners
-        self._add(layer, 0, color, (a, b, c, a, c, d))
+        if len(corners) == 4:
+            a, b, c, d = corners
+            self._add(layer, 0, color, (a, b, c, a, c, d))
+        else:
+            # All photo outlines are convex. Fan triangles share one GPU batch.
+            for i in range(2, len(corners)):
+                self._add(layer, 0, color, (corners[0], corners[i-1], corners[i]))
 
     def dot(self, point, color, diameter=5, layer=5):
         x, y = point
@@ -140,7 +168,7 @@ class _Overlay:
             blf.draw(0, text)
 
 
-def _detections(g, image):
+def _detections(g, image, full):
     from . import vision
     analysis = vision.get(image)
     if analysis is None:
@@ -148,10 +176,13 @@ def _detections(g, image):
     # Groups are suggested directions, not the user's X/Y/Z assignments.
     colors = ((0.33, 0.92, 1, 0.55), (1, 0.72, 0.23, 0.55),
               (0.85, 0.58, 1, 0.55), (0.87, 0.91, 1, 0.36))
+    if not full:
+        colors = tuple(_alpha(color, 0.3) for color in colors)
     for a, b, group in analysis.lines:
         g.line(g.screen(a), g.screen(b), colors[group], layer=-2)
-    for point in analysis.corners:
-        g.dot(g.screen(point), (0.95, 1.0, 0.72, 0.62), 3, -2)
+    if full:
+        for point in analysis.corners:
+            g.dot(g.screen(point), (0.95, 1.0, 0.72, 0.62), 3, -2)
 
 
 def _pixels(g, flat):
@@ -184,13 +215,37 @@ def _surface_grid(g, points, vertices, matrix, color):
 def _surfaces(g, p):
     for i, surface in enumerate(p.surfaces):
         active = i == p.active_surface
+        valid = surface.valid and surfaces._ready(p) and p.camera_obj is not None and not p.isolate
+        members = None
+        if surface.kind == 'LINES':
+            members = [m.index for m in surface.members if ops.usable(p, m.index)]
+            if not members:
+                continue
+            if active:
+                for j in members:
+                    a, b, _ = ops._line(p.segments[j])
+                    g.line(g.screen(a), g.screen(b), _alpha(_CYAN, 0.34), 12, 1)
+        if not valid:
+            if not active and p.tool != 'PARALLEL':
+                continue
+            outline = surfaces.footprint(p, surface, members)
+            if outline:
+                points = tuple(map(g.screen, outline))
+                g.fill(points, _alpha(_CYAN, 0.16 if active else 0.055), -2)
+                for j, point in enumerate(points):
+                    g.dashed(points[j-1], point, _CYAN, 1.5, 1)
+                label_at = points[0]
+            elif members:
+                label_at = g.screen(ops._line(p.segments[members[0]])[0])
+            else:
+                continue
+            g.label(label_at, surface.name + ' · 2D', _CYAN, (8, 30))
+            continue
         points = _pixels(g, surface.pixels)
-        valid = surface.valid and p.origin_set and p.camera_obj is not None
-        color = (_CYAN if active else (0.52, 0.94, 0.8, 0.80)) if valid else _ERROR
-        if valid:
-            g.fill(points, _alpha(color, 0.11 if active else 0.045), -2)
-            _surface_grid(g, points, surface.vertices, p.camera_obj.matrix_world,
-                          _alpha(color, 0.55 if active else 0.26))
+        color = _CYAN if active else (0.52, 0.94, 0.8, 0.80)
+        g.fill(points, _alpha(color, 0.11 if active else 0.045), -2)
+        _surface_grid(g, points, surface.vertices, p.camera_obj.matrix_world,
+                      _alpha(color, 0.55 if active else 0.26))
         g.loop(points, color, 2 if active else 1, 1)
         if active:
             index = int(p.surface_options.edge)
@@ -198,8 +253,7 @@ def _surfaces(g, p):
             for letter, point in zip('ABCD', points):
                 g.dot(point, color, 6)
                 g.label(point, letter, color, (7, -18))
-        if active or not valid:
-            g.label(points[0], surface.name if valid else surface.name + ' (invalid)', color)
+            g.label(points[0], surface.name, color)
 
 
 def _boxes(g, p):
@@ -227,7 +281,7 @@ def _boxes(g, p):
 def _dimension(scene, model, i, segment):
     known = segment.known_length
     if not model.metric[i]:
-        return ('? (check reference)' if known else '? (connect or measure)'), _WHITE
+        return '? (check reference)', _WHITE
     length = model.lengths[i]
     if not known:
         return '~' + format_length(scene, length), _GOLD
@@ -241,35 +295,75 @@ def _dimension(scene, model, i, segment):
 def _segments(g, scene):
     p = scene.img2cube
     model = None
-    if (p.show_dimensions and p.solved and
+    if (p.show_dimensions and p.solved and not p.stale and
             (p.scale_locked or p.boxes or p.surfaces or any(s.known_length for s in p.segments))):
-        from .operators import reconstruction
-        model = reconstruction(p)
+        try:
+            model = ops.reconstruction(p)
+        except ValueError as exc:
+            g.label((8, 20), str(exc), _ERROR)
+    endpoints = {}
     for i, segment in enumerate(p.segments):
-        color = AXIS_COLORS[segment.axis]
-        start, end = (segment.x1, segment.y1), (segment.x2, segment.y2)
+        if not ops.visible(p, i):
+            continue
+        start, end, axis = ops._line(segment)
         a, b = g.screen(start), g.screen(end)
-        g.guide(start, end, color)
-        selected = i == p.selected_segment
         mid = ((a[0]+b[0])*0.5, (a[1]+b[1])*0.5)
-        if p.tool == 'SNAP':
-            g.line(a, b, _alpha(color, 0.35), 8, 3)
-        if segment.outlier:
-            g.line(a, b, _alpha(_ERROR, 0.65), 9, 3)
-            g.label(mid, f'Outlier: {segment.error_px:.1f} px', _ERROR, (8, -21))
-        if selected:
-            g.line(a, b, _alpha(_WHITE, 0.65), 6, 4)
-            g.line(a, b, _GOLD, 3, 4)
+        selected = segment.selected or i == p.selected_segment
+        disabled = segment.disabled
+        excluded = segment.excluded and not segment.issue
+        color = _DISABLED if disabled else (_EXCLUDED if excluded else AXIS_COLORS[axis])
+        label = f'#{i+1}'
+        if disabled:
+            label += ' · Disabled'
         else:
-            g.line(a, b, color, 3 if segment.calibration else 2, 3)
-        g.dot(a, color)
-        g.dot(b, color)
-        if model is not None:
-            g.label(mid, *_dimension(scene, model, i, segment))
+            g.guide(start, end, color)
+            if p.tool == 'SNAP':
+                g.line(a, b, _alpha(color, 0.35), 8, 3)
+            if excluded:
+                g.line(a, b, _alpha(_EXCLUDED, 0.38), 10, 3)
+                label += ' · Excluded'
+            elif segment.issue or segment.outlier:
+                g.line(a, b, _alpha(_ERROR, 0.7), 12, 3)
+                if segment.suggested_axis >= 0:
+                    label += f' · {"XYZ"[axis]} → {"XYZ"[segment.suggested_axis]}'
+                else:
+                    label += ' · ' + (segment.issue or 'Outlier')
+            if segment.error_px >= 0 and (selected or segment.issue or segment.outlier or excluded):
+                label += f' · {segment.error_px:.1f} px'
+        if selected:
+            g.line(a, b, _DARK, 9, 4)
+            g.line(a, b, _GOLD if i == p.selected_segment else _WHITE, 7, 4)
+        g.line(a, b, color, 3 if selected or segment.calibration else 2, 4)
+        for letter, point in zip('AB', (a, b)):
+            if selected:
+                g.dot(point, _GOLD, 9, 5)
+                if p.tool == 'SELECT':
+                    endpoints.setdefault(point, []).append(f'#{i+1} {letter}')
+            g.dot(point, color, 5, 6)
+        if not disabled and (segment.issue or segment.outlier or excluded):
+            g.label(mid, label, _EXCLUDED if excluded else _ERROR, offset=(8, 27))
+        else:
+            g.label(mid, label, _GOLD if selected else color)
+        if not disabled and model is not None and (model.metric[i] or segment.known_length):
+            g.label(mid, *_dimension(scene, model, i, segment), offset=(8, -21))
+        if not disabled and p.preview_fix and segment.fixable:
+            u, v = _pixels(g, segment.proposal)
+            for old, new in ((a, u), (b, v)):
+                g.line(old, new, _FIX, 1.5, 6)
+                g.dot(new, _FIX, 6, 6)
+            g.dashed(u, v, _FIX, 3, 6)
+    for point, names in endpoints.items():
+        g.label(point, ' · '.join(names), _GOLD, (7, -19))
+    for pixel in topology.junction_points(p, visible_only=True):
+        point = g.screen(pixel)
+        g.dot(point, _DARK, 8, 5)
+        g.dot(point, _CYAN, 5, 6)
     if p.origin_set:
-        for snap in p.snaps:
-            if snap.point is not None and snap.valid:
-                g.dot(g.screen((snap.x, snap.y)), _CYAN, 8, 6)
+        if not p.stale:
+            for snap in p.snaps:
+                if (snap.point is not None and snap.valid and
+                        (snap.segment < 0 or ops.usable(p, snap.segment))):
+                    g.dot(g.screen((snap.x, snap.y)), _CYAN, 8, 6)
         x, y = g.screen((p.origin_pixel_x, p.origin_pixel_y))
         s = 12 * g.ui
         g.line((x-s, y-s), (x+s, y+s), _GOLD, 2, 6)
@@ -282,13 +376,40 @@ def _live(g):
     target, cursor = preview['target'], preview['cursor']
     a, b = preview['p1'], preview['p2']
     color = AXIS_COLORS.get(preview['axis'], _WHITE)
+    if preview.get('pair'):
+        g.line(*map(g.screen, preview['pair']), _CYAN, 7, 7)
+    for polygon in (preview['first_face'], preview['face']):
+        if polygon:
+            points = tuple(map(g.screen, polygon))
+            g.fill(points, _alpha(_CYAN, 0.18), 6)
+            g.loop(points, _CYAN, 3, 7)
+    for line in preview['crossing']:
+        a1, b1 = map(g.screen, line[:2])
+        g.line(a1, b1, _alpha(_CYAN, 0.85), 5, 7)
+        if target is not None:
+            t, _ = ops.picking.project(target, line)
+            if t < 0 or t > 1:
+                g.dashed(a1 if t < 0 else b1, g.screen(target), _CYAN, 2, 7)
     if preview['highlight'] is not None:
         h1, h2 = map(g.screen, preview['highlight'])
         g.line(h1, h2, _alpha(_WHITE, 0.65), 7, 7)
         g.line(h1, h2, color, 3, 7)
-    if preview['active'] and a is not None and b is not None and mode in {'DRAW', 'EDIT', ''}:
-        g.guide(a, b, color)
-        g.line(g.screen(a), g.screen(b), _alpha(color, 0.8), 3, 7)
+    if preview['box'] is not None:
+        rect = _rect(*g.screen(preview['box'][0]), *g.screen(preview['box'][1]))
+        g.fill(rect, _alpha(_CYAN, 0.12), 6)
+        g.loop(rect, _CYAN, 1.5, 7)
+    if preview['guide'] is not None:
+        ext = _extend_to_edges(*a, *preview['guide'], *g.size)
+        if ext:
+            g.dashed(g.screen(ext[0]), g.screen(ext[1]), color, 2, 7)
+    if preview['active'] and a is not None and b is not None:
+        if preview['guide'] is None:
+            g.guide(a, b, color)
+        if preview['warning']:
+            g.line(g.screen(a), g.screen(b), _alpha(_ERROR, 0.7), 8, 7)
+        for other, axis in preview['branches']:
+            g.line(g.screen(other), g.screen(b), AXIS_COLORS[axis], 3, 7)
+        g.line(g.screen(a), g.screen(b), _alpha(color, 0.9), 3, 7)
         g.dot(g.screen(a), color, 6, 7)
     if preview['path'] and (mode != 'DETECT_PLANE' or target is not None):
         path = [g.screen(point) for point in preview['path']]
@@ -374,7 +495,7 @@ def _hover(context, canvas):
             x += gap if x + width + gap < right else -width - gap
             y += gap if y + height + gap < h else -height - gap
         x = max(left + 5, min(x, right - width - 5))
-        g.label((x, y), preview['label'], _WHITE, (0, 0))
+        g.label((x, y), preview['label'], _ERROR if preview['warning'] else _WHITE, (0, 0))
     g.draw()
 
 
@@ -410,16 +531,21 @@ def _draw():
         return
     p = context.scene.img2cube
     g = _Overlay(context, canvas)
-    if p.show_detected:
-        _detections(g, p.source_image)
+    if p.show_detected or p.tool in ops.EDGE_TOOLS:
+        _detections(g, p.source_image, p.show_detected)
     if p.show_planes:
         _surfaces(g, p)
-    _boxes(g, p)
+    if not p.stale and not p.isolate:
+        _boxes(g, p)
     _segments(g, context.scene)
-    live = preview['area'] in (0, context.area.as_pointer())
+    if p.stale and p.solved and not ops.capturing(p):
+        left, _ = _visible_width(context)
+        g.label((left, 12 * g.ui), 'Last matched camera · Not updated', _ERROR)
+    # Geometry is shared; the loupe and cursor hints belong to the hovered view.
+    live = not preview.get('discard') and preview['mode'] == p.tool
     if live:
         _live(g)
-    hover = live and (preview['magnify'] or preview['label'])
+    hover = live and preview['area'] == context.area.as_pointer() and (preview['magnify'] or preview['label'])
     if not (g.batches or g.labels or hover):
         return
     blend, depth = gpu.state.blend_get(), gpu.state.depth_test_get()

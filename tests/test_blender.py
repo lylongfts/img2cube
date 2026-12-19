@@ -45,7 +45,7 @@ def photo(pp, level=False):
     return project
 
 
-def check_axes(solver, picking):
+def check_axes(solver, picking, analyze):
     for pair in ((0, 1), (0, 2), (1, 2)):
         project = photo((800, 500))
         # Only a single segment on the missing axis. Its metric length must
@@ -68,6 +68,29 @@ def check_axes(solver, picking):
     model = solver.reconstruct(lines, [4, 0, 0, 0, 0, 0], cam, origin)
     np.testing.assert_allclose(model.world_point(4, project(Z)), Z, atol=1e-8)
     print('PASS vertical vanishing point at infinity')
+
+    # A cropped level photo: two correct uprights may disagree with the
+    # provisional centred camera. Their common VP is at infinity, not missing.
+    cropped = photo((800, 390), level=True)
+    horizontal = tuple((cropped(a), cropped(b), ax) for a, b, ax in EDGES[:4])
+    verticals = (((1320, 180), (1320, 315), 2), ((200, 810), (200, 80), 2))
+    first = analyze(horizontal + verticals[:1], (1600, 1000))
+    assert first.camera is not None and not first.findings
+    second = analyze(horizontal + verticals, (1600, 1000), previous=first.camera)
+    assert not second.findings and second.camera.n_vps == 2, second.message
+    np.testing.assert_allclose(second.camera.pp, (800, 390), atol=1e-6)
+    np.testing.assert_allclose(second.camera.f, 1040., atol=1e-6)
+    assert max(second.camera.errors) < 1e-6
+    noisy = horizontal + (((1320, 180), (1320.7, 315), 2), verticals[1])
+    hand = analyze(noisy, (1600, 1000), previous=first.camera)
+    assert not hand.findings and hand.camera.residual < .5
+    np.testing.assert_allclose(hand.camera.pp, (800, 390), atol=1)
+    locked = analyze(horizontal + verticals, (1600, 1000), centered=True)
+    assert locked.findings or np.array_equal(locked.camera.pp, (800, 500))
+    bad = horizontal + (verticals[0], ((200, 810), (380, 80), 2))
+    report = analyze(bad, (1600, 1000), previous=second.camera)
+    assert 5 in report.findings and 4 not in report.findings
+    print('PASS shifted horizon, two correct Z lines, centre lock and slanted outlier')
 
     # The drawn portions do not touch: the chosen origin explicitly joins
     # the two extensions. A point on the other guide must use the same scale.
@@ -176,7 +199,10 @@ def check_scene(addon, area, size, pp):
     assert not p.snaps[-1].valid
     p.selected_segment = 3
     bpy.ops.img2cube.remove_segment(index=1)
-    assert not p.solved and not p.origin_set and p.selected_segment == 2
+    # The remaining axes still determine the camera. Keep the origin and its bindings.
+    assert p.solved and p.origin_set and p.selected_segment == 2
+    assert p.origin_seg_b == 2
+    np.testing.assert_allclose(p.snaps[2].point.location, (np.asarray(Y) - X) * 2, atol=5e-5)
     assert p.snaps[2].segment == 1
     bpy.ops.img2cube.clear_snap_points()
     assert not bpy.data.collections['img2cube_points'].objects
@@ -238,29 +264,45 @@ def check_controls(addon, area):
     pixels = np.ones((360, 600, 4), np.float32)
     pixels[60:300, 100:500, :3] = 0
     p.source_image.pixels.foreach_set(pixels.ravel())
-    assert bpy.ops.img2cube.analyze_image() == {'FINISHED'}
+    # Select from a cold cache, with no Analyze click or persistent overlay.
+    assert addon.vision.get(p.source_image) is None
+    tool = addon.editing._ImagePick()
+    tool._prepare(p, 'SELECT')
     targets = addon.editing.targets
-    cursor = (104, 63)
     scale = (1, 1)
+    first = targets(p, 'SELECT', (200, 63), scale)[0]
+    assert not p.show_detected and first.hit.index == -1
+    assert all(abs(pixel[1] - 60) < .1 for pixel in first.highlight)
+    p.active_axis = '0'
+    assert tool._accept(bpy.context, first, False)
+    p.active_axis = '1'
+    hit = targets(p, 'SELECT', (200, 63), scale)[0]
+    assert hit.hit.index == 0 and p.segments[0].axis == 0
+    second = targets(p, 'SELECT', (103, 200), scale)[0]
+    assert tool._accept(bpy.context, second, True)
+    assert op.selected(p) == (0, 1) and not p.solved and not p.message
+    tool._stop(bpy.context)
+    assert not p.show_detected
+    op._remove_lines(scene, (0, 1))
+    assert bpy.ops.img2cube.analyze_image() == {'FINISHED'}
+    cursor = (104, 63)
     assert targets(p, 'DRAW', cursor, scale, True)[0].hit.pixel == cursor
     p.draw_mode = 'MANUAL'
     assert targets(p, 'DRAW', cursor, scale)[0].hit.pixel == cursor
     p.draw_mode = 'ASSISTED'
     choices = targets(p, 'DRAW', cursor, scale)
     np.testing.assert_allclose(choices[0].hit.pixel, (100, 60), atol=.2)
-    auto = targets(p, 'AUTO', (200, 63), scale)[0]
-    assert all(abs(pixel[1] - 60) < .1 for pixel in auto.highlight)
     quad = targets(p, 'DETECT_PLANE', (300, 180), scale)[0].quad
     assert all(any(np.linalg.norm(np.subtract(a, b)) < .2 for a in quad)
                for b in ((100, 60), (500, 60), (100, 300), (500, 300)))
-    print('PASS clean image switch, manual, assisted, free, Auto Pick and plane candidates')
+    print('PASS cold Select, existing-line priority, Shift-add, manual, assisted and plane candidates')
 
 
 def main():
     assert bpy.app.background, 'Use Blender background mode in a fresh factory scene.'
     addon = load_extension()
     try:
-        check_axes(addon.operators.solver, addon.operators.picking)
+        check_axes(addon.solver, addon.operators.picking, addon.operators.matching.diagnostics.analyze)
         check_picking(addon.operators.picking)
         area = next(a for a in bpy.context.screen.areas if a.type == 'VIEW_3D')
         area.type = 'IMAGE_EDITOR'
@@ -269,7 +311,8 @@ def main():
             check_scene(addon, area, (900, 1440), (493, 651))
             check_scene(addon, area, (1600, 1000), (765, 540))
             check_controls(addon, area)
-        for name in ('solver', 'vision', 'draw', 'references', 'surfaces'):
+        for name in ('solver', 'vision', 'draw', 'references', 'surfaces', 'geometry',
+                     'diagnostics', 'line_planes', 'interaction', 'workflow', 'junctions'):
             path = Path(__file__).with_name(f'test_{name}.py')
             spec = importlib.util.spec_from_file_location(f'test_{name}', path)
             module = importlib.util.module_from_spec(spec)

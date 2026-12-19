@@ -2,11 +2,12 @@
 """Photographic planes, linked construction, placement and independent mesh snapshots."""
 
 from functools import lru_cache
+from math import pi
 
 import bpy
 import numpy as np
 from bpy.props import (
-    BoolProperty, EnumProperty, FloatProperty, FloatVectorProperty, IntProperty,
+    BoolProperty, CollectionProperty, EnumProperty, FloatProperty, FloatVectorProperty, IntProperty,
     PointerProperty, StringProperty,
 )
 from bpy.types import Operator, PropertyGroup, UIList
@@ -22,7 +23,13 @@ _ANCHORS = [('ORIGIN', 'Origin', 'Pass through the matched origin before offset'
 _EDGES = [(str(i), label, 'Shared edge of the active plane')
           for i, label in enumerate(('A–B', 'B–C', 'C–D', 'D–A'))]
 _KINDS = [('QUAD', 'Image corners', ''), ('PATCH', 'Sized plane', ''),
-          ('EXTEND', 'Perpendicular', ''), ('PARALLEL', 'Parallel', '')]
+          ('EXTEND', 'Perpendicular', ''), ('PARALLEL', 'Parallel', ''),
+          ('LINES', 'Selected lines', 'Live group of coplanar lines')]
+_MODES = [('STANDARD', 'Standard', 'Confirm XY, XZ or YZ'),
+          ('ROTATED', 'Rotated wall', 'Put the base on a known floor and build vertically'),
+          ('TILT', 'Advanced: signed tilt', 'Rotate about an independently resolved edge'),
+          ('POINTS', 'Advanced: three snaps', 'Use three noncollinear 3D snap points')]
+_POINT_FIELDS = ('point_a', 'point_b', 'point_c')
 
 
 def _is_snap(self, obj):
@@ -34,16 +41,62 @@ def _update(scene):
     update_placement(scene)
 
 
+def _invalidate(p):
+    # A deleted support can affect distant planes via shared lines or snaps.
+    # If the last match is kept, none of these cached results is current.
+    for s in p.surfaces:
+        s.valid = s.metric = s.needs_depth = False
+        s.measured = 0
+        s.issue = ''
+    for snap in p.snaps:
+        snap.valid = False
+
+
+def _graph_changed(scene):
+    from .operators import geometry_changed
+    _invalidate(scene.img2cube)
+    geometry_changed(scene)
+
+
 def _changed(self, context):
     if self.defined:
         _update(self.id_data)
+
+
+def _orientation_changed(self, context):
+    if self.defined and (self.kind == 'LINES' or self.id_data.img2cube.plane_links):
+        _graph_changed(self.id_data)
+    else:
+        _changed(self, context)
+
+
+class LineMember(PropertyGroup):
+    index: IntProperty(default=-1)
+
+
+class PlaneLink(PropertyGroup):
+    """Symmetric direction constraint; never a parent or a depth connection."""
+    a: IntProperty()
+    b: IntProperty()
 
 
 class Surface(PropertyGroup):
     name: StringProperty(name='Name')
     kind: EnumProperty(items=_KINDS)
     defined: BoolProperty()
-    axis: EnumProperty(name='Plane', items=_AXES, update=_changed)
+    mode: EnumProperty(items=_MODES)
+    members: CollectionProperty(type=LineMember)
+    base_index: IntProperty(default=-1)
+    point_a: PointerProperty(type=bpy.types.Object, name='A', poll=_is_snap, update=_orientation_changed)
+    point_b: PointerProperty(type=bpy.types.Object, name='B', poll=_is_snap, update=_orientation_changed)
+    point_c: PointerProperty(type=bpy.types.Object, name='C', poll=_is_snap, update=_orientation_changed)
+    tilt: FloatProperty(name='Signed tilt', subtype='ANGLE', min=-pi / 2, max=pi / 2,
+                        update=_orientation_changed,
+                        description='Positive about the line from its first to its second point')
+    reach: FloatProperty(name='Edge reach', unit='LENGTH', update=_changed,
+                         description='Signed second dimension for a single edge; zero uses a square')
+    axis: EnumProperty(name='Plane', items=[*_AXES, ('AUTO', 'Auto', 'Use the member directions')],
+                       update=_orientation_changed)
     anchor: EnumProperty(name='Through', items=_ANCHORS, update=_changed)
     snap: PointerProperty(type=bpy.types.Object, name='Snap', poll=_is_snap, update=_changed)
     offset: FloatProperty(name='Signed offset', unit='LENGTH', update=_changed)
@@ -60,6 +113,7 @@ class Surface(PropertyGroup):
     normal: FloatVectorProperty(size=3)
     valid: BoolProperty()
     metric: BoolProperty()
+    needs_depth: BoolProperty()
     issue: StringProperty()
     scale_source: BoolProperty()
     known_ab: FloatProperty(name='Known AB', min=0, unit='LENGTH', update=_changed)
@@ -103,8 +157,8 @@ class SurfaceOptions(PropertyGroup):
     rotation: FloatProperty(name='Rotate', subtype='ANGLE')
     clearance: FloatProperty(name='Lift', unit='LENGTH')
     show_grid: BoolProperty(name='3D preview grids', default=True)
-    show_new: BoolProperty(default=True)
-    show_dimensions: BoolProperty(default=True)
+    show_new: BoolProperty()
+    show_dimensions: BoolProperty()
     show_mesh: BoolProperty()
     show_placement: BoolProperty()
 
@@ -126,7 +180,8 @@ def _scale_source(s, previous):
 
 def fit(p, camera, origin_pixel):
     """Return an independent origin depth, never modifying RNA during redraw."""
-    if not any(not s.check_only and (s.known_ab or s.known_ad or s.known_measure)
+    if not any(s.kind in {'QUAD', 'EXTEND'} and not s.check_only
+               and (s.known_ab or s.known_ad or s.known_measure)
                for s in p.surfaces):
         return None
     definitions = []
@@ -205,42 +260,103 @@ def _fit(pp, f, rotation, origin_pixel, definitions):
     return float(result)
 
 
-def _snap_anchor(p, model, index, point):
-    if point is not None:
+def _bound_point(p, previous, obj):
+    if obj is not None:
         for snap in p.snaps:
-            if snap.point != point:
+            if snap.point != obj:
                 continue
             pixel = (snap.x, snap.y)
-            if snap.segment >= 0:
-                position = model.world_point(snap.segment, pixel)
-            elif 0 <= snap.surface < index:
-                position = world_point(p, model, snap.surface, pixel)
-            else:
-                raise ValueError('Choose a snap from an earlier plane.')
-            if position is not None:
-                return position
+            if 0 <= snap.segment < len(p.segments) and not p.segments[snap.segment].disabled:
+                return geo.BoundPoint(snap.segment, pixel)
+            if snap.segment < 0 and 0 <= snap.surface < len(previous):
+                return geo.BoundPoint(-1, pixel, previous[snap.surface])
             break
-    raise ValueError('Choose a snap with a resolved 3D position.')
+    return geo.BoundPoint(-1, ())
 
 
-def _build(p, model, index, s, planes, metric):
-    camera, centre = model.camera, model.centre
-    if s.kind in {'EXTEND', 'PARALLEL'}:
-        if not 0 <= s.parent_index < index or planes[s.parent_index] is None:
-            raise ValueError('Resolve the parent plane first.')
-        base = planes[s.parent_index]
-        if s.kind == 'EXTEND' and (metric or not s.extent):
-            return base.extend(camera, centre, int(s.edge), s.end, s.extent)
-        if s.kind == 'PARALLEL' and metric:
-            return base.parallel(s.offset)
-        raise ValueError('Known offsets need a metric origin.')
-    if not metric and (s.offset or s.kind == 'PATCH'):
-        raise ValueError('Set the scale before using real dimensions.')
-    anchor = (_snap_anchor(p, model, index, s.snap) if s.anchor == 'SNAP' else np.zeros(3))
-    anchor = anchor + geo.normal(s.axis) * s.offset
-    if s.kind == 'PATCH':
-        return geo.patch(s.axis, anchor, s.width, s.height)
-    return geo.quad(camera, centre, s.axis, anchor, _points(s.corners))
+def _enabled(p, s):
+    return tuple(m.index for m in s.members
+                 if 0 <= m.index < len(p.segments) and not p.segments[m.index].disabled)
+
+
+def _definitions(p, stop=None):
+    """Freeze only earlier dependencies. No RNA, stale vertices or Empty locations in the solver."""
+    previous = []
+    for i, s in enumerate(p.surfaces):
+        if i == stop:
+            break
+        parent = previous[s.parent_index] if 0 <= s.parent_index < i else None
+        if s.kind == 'LINES':
+            points = (tuple(_bound_point(p, previous, getattr(s, field)) for field in _POINT_FIELDS)
+                      if s.mode == 'POINTS' else ())
+            definition = geo.LinePlane(i, s.mode, plane_axis(p, s), _enabled(p, s), s.base_index,
+                                       parent, s.tilt, points, s.reach)
+        else:
+            anchor = _bound_point(p, previous, s.snap) if s.anchor == 'SNAP' else None
+            definition = geo.PhotoPlane(i, s.kind, s.axis, s.offset, anchor,
+                                        (s.width, s.height), tuple(s.corners), parent,
+                                        int(s.edge), tuple(s.end), s.extent)
+        previous.append(definition)
+    return previous
+
+
+def constraints(p):
+    """Emit a single relation per group, not duplicate calibration strokes."""
+    result = []
+    definitions = None
+    for i, s in enumerate(p.surfaces):
+        if s.kind != 'LINES':
+            continue
+        if s.mode == 'STANDARD':
+            axis = plane_axis(p, s)
+            if axis == 'ASK':
+                continue  # parallel marks alone have no unique plane normal
+            ids = _enabled(p, s)
+            value = tuple(geo.normal(axis))
+        else:
+            if definitions is None:
+                definitions = _definitions(p)
+            value = definitions[i]
+            ids = value.members
+        if ids:
+            result.append(('PLANE', ids, value))
+    return tuple(result)
+
+
+def local_indices(p):
+    indices = set()
+    for s in p.surfaces:
+        if s.kind != 'LINES' or s.mode == 'STANDARD':
+            continue
+        for i in _enabled(p, s):
+            if s.mode == 'ROTATED' and i != s.base_index and p.segments[i].axis == 2:
+                continue  # a vertical remains a real calibration direction
+            if s.mode == 'TILT' and i == s.base_index:
+                continue  # hinge depth comes from its own original direction
+            indices.add(i)
+    return indices
+
+
+def _unlink(s, indices):
+    for j in reversed(range(len(s.members))):
+        if s.members[j].index in indices:
+            s.members.remove(j)
+    if s.base_index in indices:
+        s.base_index = -1
+
+
+def remove_line(p, index):
+    """Called before removal, including for each item in a descending batch."""
+    for s in p.surfaces:
+        if s.kind != 'LINES':
+            continue
+        _unlink(s, (index,))
+        for member in s.members:
+            if member.index > index:
+                member.index -= 1
+        if s.base_index > index:
+            s.base_index -= 1
+    _invalidate(p)
 
 
 def refresh(scene, model):
@@ -248,18 +364,20 @@ def refresh(scene, model):
     p = scene.img2cube
     planes, sources = [], []
     metric = bool(model.origin and model.metric[model.origin.index])
-    for index, s in enumerate(p.surfaces):
+    for s, definition in zip(p.surfaces, _definitions(p)):
         s.scale_source = _scale_source(s, sources)
         sources.append(s.scale_source)
         s.measured = 0
+        s.needs_depth = False
         try:
             if model.origin is None:
                 raise ValueError('Set a matched origin first.')
-            plane = _build(p, model, index, s, planes, metric)
+            plane = definition.build(model, planes)
             pixels = plane.pixels(model.camera, model.centre)
         except ValueError as exc:
             s.valid = s.metric = False
-            s.issue = str(exc)
+            s.needs_depth = isinstance(exc, geo.MissingDepth)
+            s.issue = '' if s.needs_depth else str(exc)
             s.vertices = (0.0,) * 12
             s.normal = (0.0,) * 3
             s.pixels = s.corners[:] if s.kind == 'QUAD' else (0.0,) * 8
@@ -277,9 +395,57 @@ def refresh(scene, model):
                 s.issue = str(exc)
 
 
+@lru_cache(maxsize=64)
+def _outline(endpoints):
+    """Convex envelope of marked pixels only; never infer an unseen corner."""
+    points = sorted(set(endpoints))
+    if len(points) < 3:
+        return ()
+
+    def half(sequence):
+        stack = []
+        for x, y in sequence:
+            while len(stack) >= 2:
+                (a, b), (c, d) = stack[-2:]
+                if (c-a)*(y-b) > (d-b)*(x-a):
+                    break
+                stack.pop()
+            stack.append((x, y))
+        return stack[:-1]
+
+    hull = half(points) + half(reversed(points))
+    if len(hull) < 3:
+        return ()
+    area2 = sum(hull[i-1][0]*y - hull[i-1][1]*x for i, (x, y) in enumerate(hull))
+    span = max(points[-1][0] - points[0][0], max(y for x, y in hull) - min(y for x, y in hull))
+    return tuple(hull) if area2 > span else ()  # no subpixel slivers
+
+
+def footprint(p, s, members=None):
+    """Visible photo polygon shared by drawing and Parallel hit testing."""
+    if s.kind == 'LINES':
+        if members is None:
+            from .operators import usable
+            members = [m.index for m in s.members if usable(p, m.index)]
+        if not members:
+            return ()
+        if not (_ready(p) and s.valid) or p.isolate:
+            from .topology import line
+            return _outline(tuple(pt for i in members for pt in line(p.segments[i])[:2]))
+    elif p.isolate:
+        return ()
+    if _ready(p) and s.valid:
+        coords = s.pixels
+    elif s.kind == 'QUAD':
+        coords = s.corners
+    else:
+        return ()
+    return tuple((coords[i], coords[i+1]) for i in range(0, 8, 2))
+
+
 def world_point(p, model, index, pixel):
     """Intersect the full support plane; the quad only bounds its mesh and preview."""
-    if not p.solved or not p.origin_set or not 0 <= index < len(p.surfaces) or model.origin is None:
+    if not _ready(p) or not 0 <= index < len(p.surfaces) or model.origin is None:
         return None
     s = p.surfaces[index]
     if not s.valid:
@@ -297,11 +463,24 @@ def _active(p):
     return p.surfaces[p.active_surface]
 
 
+def _ready(p):
+    return p.solved and not p.stale and p.origin_set
+
+
 def _model(p):
     from .operators import reconstruction
-    if not (p.solved and p.origin_set):
-        raise ValueError('Solve and set an origin first.')
+    if not _ready(p):
+        raise ValueError('Resolve the camera and set an origin first.')
     return reconstruction(p)
+
+
+def _new_name(p, prefix):
+    # Deleting a non-last plane can leave this number in use. Floor references
+    # must still be unambiguous without asking the user for a name.
+    number = len(p.surfaces)
+    while f'{prefix} {number}' in p.surfaces:
+        number += 1
+    return f'{prefix} {number}'
 
 
 def _create(scene, mode, pixels):
@@ -320,7 +499,7 @@ def _create(scene, mode, pixels):
     s = p.surfaces.add()
     s.kind = kind
     if axis:
-        s.name = f'{axis} plane {len(p.surfaces)}'
+        s.name = _new_name(p, f'{axis} plane')
         s.axis, s.anchor, s.snap = axis, options.anchor, options.snap
         s.offset = options.offset
         if kind == 'QUAD':
@@ -330,10 +509,10 @@ def _create(scene, mode, pixels):
     else:
         s.parent_index = p.active_surface
         if kind == 'EXTEND':
-            s.name = f'Return {len(p.surfaces)}'
+            s.name = _new_name(p, 'Return')
             s.edge, s.end = options.edge, pixels[0]
         else:
-            s.name = f'Parallel {len(p.surfaces)}'
+            s.name = _new_name(p, 'Parallel')
             s.offset = options.separation
     s.defined = True
     refresh(scene, model)
@@ -348,10 +527,22 @@ def _create(scene, mode, pixels):
 
 def _remove(scene):
     p = scene.img2cube
-    _active(p)
+    line_group = _active(p).kind == 'LINES'
     index = p.active_surface
-    if any(s.parent_index == index for s in p.surfaces):
+    if not line_group and any(s.parent_index == index and s.kind != 'LINES' for s in p.surfaces):
         raise ValueError('Remove linked child planes first.')
+    affects_graph = line_group or any(s.kind == 'LINES' and s.mode != 'STANDARD'
+                                       for s in p.surfaces)
+    for j in reversed(range(len(p.plane_links))):
+        link = p.plane_links[j]
+        if index in (link.a, link.b):
+            p.plane_links.remove(j)
+            affects_graph = True
+        else:
+            if link.a > index:
+                link.a -= 1
+            if link.b > index:
+                link.b -= 1
     for i in reversed(range(len(p.snaps))):
         snap = p.snaps[i]
         if snap.segment < 0:
@@ -362,10 +553,15 @@ def _remove(scene):
                 snap.surface -= 1
     p.surfaces.remove(index)
     for s in p.surfaces:
-        if s.parent_index > index:
+        if s.parent_index == index:
+            s.parent_index = -1
+        elif s.parent_index > index:
             s.parent_index -= 1
-    p.active_surface = max(0, min(index, len(p.surfaces) - 1))
-    _update(scene)
+    p.active_surface = min(index, len(p.surfaces) - 1)
+    if affects_graph:
+        _graph_changed(scene)
+    else:
+        _update(scene)
 
 
 def _place(context, surface, target, options):
@@ -546,6 +742,376 @@ def _generate(scene):
     return f'Created {obj.name} (independent snapshot)'
 
 
+def _suggest(p, indices):
+    axes = {p.segments[i].axis for i in indices if not p.segments[i].disabled}
+    return ''.join('XYZ'[i] for i in sorted(axes)) if len(axes) == 2 else 'ASK'
+
+
+def _parallel_group(p, *indices):
+    group = set(indices)
+    if p.plane_links:
+        neighbors = {}
+        for link in p.plane_links:
+            neighbors.setdefault(link.a, []).append(link.b)
+            neighbors.setdefault(link.b, []).append(link.a)
+        queue = list(indices)
+        for i in queue:
+            for j in neighbors.get(i, ()):
+                if j not in group:
+                    group.add(j)
+                    queue.append(j)
+    return group
+
+
+def _standard(s):
+    return s.kind in {'QUAD', 'PATCH'} or (s.kind == 'LINES' and s.mode == 'STANDARD')
+
+
+def _common_axis(p, indices):
+    """Intersect admissible frames; use directions, never a peer's anchor."""
+    directions = set()
+    members = set()
+    for i in indices:
+        s = p.surfaces[i]
+        if s.kind == 'LINES':
+            for m in s.members:
+                if m.index in members:
+                    raise ValueError('Planes that share an edge cannot be distinct parallel planes.')
+                members.add(m.index)
+                if s.mode == 'STANDARD' and not p.segments[m.index].disabled:
+                    directions.add('XYZ'[p.segments[m.index].axis])
+        if _standard(s) and s.axis != 'AUTO':
+            directions.update(s.axis)
+    if len(directions) > 2:
+        raise ValueError('These plane directions conflict. Check the axes or unlink the planes.')
+    return ''.join(sorted(directions)) if len(directions) == 2 else 'ASK'
+
+
+def plane_axis(p, s):
+    if s.axis != 'AUTO':
+        return s.axis
+    if p.plane_links:
+        for link in p.plane_links:
+            if s == p.surfaces[link.a] or s == p.surfaces[link.b]:
+                try:
+                    return _common_axis(p, _parallel_group(p, link.a))
+                except ValueError:
+                    return 'ASK'  # the panel reports the conflict for the whole family
+    return _suggest(p, _enabled(p, s))
+
+
+def _check_parallel(p, indices):
+    """Fully specified frames must agree, including planes defined by 3D snaps."""
+    axis = _common_axis(p, indices)
+    normal = geo.normal(axis) if axis != 'ASK' else None
+    for i in indices:
+        s = p.surfaces[i]
+        if _standard(s):
+            continue
+        if not _ready(p) or not s.valid:
+            raise ValueError(f'Resolve {s.name} to check its direction.')
+        other = np.asarray(s.normal)
+        if normal is not None and abs(normal @ other) < 1 - 1e-6:
+            raise ValueError('These plane normals are not parallel.')
+        normal = other
+    if normal is not None and axis == 'ASK' and any(_standard(p.surfaces[i]) for i in indices):
+        raise ValueError('Choose the standard plane orientation first.')
+
+
+class IMG2CUBE_OT_parallel_planes(Operator):
+    """Share a direction between existing planes without copying or joining them"""
+    bl_idname = 'img2cube.parallel_planes'
+    bl_label = 'Parallel planes'
+    bl_options = {'UNDO'}
+    source: IntProperty(options={'SKIP_SAVE'}, default=-1)
+    target: IntProperty(options={'SKIP_SAVE'}, default=-1)
+    unlink: BoolProperty(options={'SKIP_SAVE'})
+
+    def execute(self, context):
+        from .operators import redraw
+        p = context.scene.img2cube
+        a, b = self.source if self.source >= 0 else p.active_surface, self.target
+        if a == b or min(a, b) < 0 or max(a, b) >= len(p.surfaces):
+            self.report({'WARNING'}, 'Choose two different planes.')
+            return {'CANCELLED'}
+        if self.unlink:
+            for i, link in enumerate(p.plane_links):
+                if {link.a, link.b} == {a, b}:
+                    p.plane_links.remove(i)
+                    break
+            else:
+                return {'CANCELLED'}
+        else:
+            if b in _parallel_group(p, a):
+                self.report({'INFO'}, 'These planes already share a direction.')
+                return {'CANCELLED'}
+            try:
+                _check_parallel(p, _parallel_group(p, a, b))
+            except ValueError as exc:
+                self.report({'WARNING'}, str(exc))
+                return {'CANCELLED'}
+            link = p.plane_links.add()
+            link.a, link.b = a, b
+            p.active_surface = a
+        if any(s.kind == 'LINES' for s in p.surfaces):
+            _graph_changed(context.scene)
+        else:
+            _update(context.scene)
+        redraw(context)
+        return {'FINISHED'}
+
+
+class IMG2CUBE_MT_parallel_planes(bpy.types.Menu):
+    bl_label = 'Parallel to'
+
+    def draw(self, context):
+        p = context.scene.img2cube
+        linked = _parallel_group(p, p.active_surface)
+        for i, s in enumerate(p.surfaces):
+            if i not in linked:
+                self.layout.operator('img2cube.parallel_planes', text=s.name, icon='MESH_PLANE').target = i
+
+
+def _parallel_panel(col, p):
+    if len(p.surfaces) < 2:
+        return
+    active = p.active_surface
+    linked = _parallel_group(p, active)
+    for link in p.plane_links:
+        if active not in (link.a, link.b):
+            continue
+        peer = link.b if link.a == active else link.a
+        row = col.row(align=True)
+        row.label(text=f'Parallel: {p.surfaces[peer].name}', icon='LINKED')
+        op = row.operator('img2cube.parallel_planes', text='', icon='X', emboss=False)
+        op.target, op.unlink = peer, True
+    if len(linked) > 1:
+        try:
+            _check_parallel(p, linked)
+        except ValueError as exc:
+            from .ui import _message
+            _message(col, str(exc), 'ERROR')
+    remaining = len(p.surfaces) - len(linked)
+    if remaining == 1:
+        i = next(i for i in range(len(p.surfaces)) if i not in linked)
+        col.operator('img2cube.parallel_planes', text=f'Parallel to {p.surfaces[i].name}',
+                     icon='LINKED').target = i
+    elif remaining > 1:
+        col.menu('IMG2CUBE_MT_parallel_planes', text='Parallel to…', icon='LINKED')
+
+
+def shared_plane(p, ids):
+    if len(ids) >= 2:
+        selected = set(ids)
+        for i, s in enumerate(p.surfaces):
+            if s.kind == 'LINES' and selected.issubset(m.index for m in s.members):
+                return i
+    return None
+
+
+def _link(s, indices):
+    existing = {m.index for m in s.members}
+    for i in indices:
+        if i not in existing:
+            s.members.add().index = i
+
+
+def _snap_names(self, context, text):
+    return [snap.point.name for snap in context.scene.img2cube.snaps if snap.point and snap.valid]
+
+
+def _floor_names(self, context, text):
+    return [s.name for s in context.scene.img2cube.surfaces if _floor(s)]
+
+
+def _floor(s):
+    if s.kind in {'QUAD', 'PATCH'} or (s.kind == 'LINES' and s.mode == 'STANDARD'):
+        return plane_axis(s.id_data.img2cube, s) == 'XY'
+    return s.valid and abs(s.normal[2]) > 1 - 1e-7
+
+
+def _snap_object(p, name):
+    for snap in p.snaps:
+        if snap.point and snap.point.name == name and snap.valid:
+            return snap.point
+    raise ValueError('Choose existing 3D snaps, not unbound objects.')
+
+
+class IMG2CUBE_OT_line_plane(Operator):
+    """Group existing strokes without merging, copying or deleting them"""
+    bl_idname = 'img2cube.line_plane'
+    bl_label = 'Create Plane'
+    bl_options = {'UNDO'}
+
+    action: EnumProperty(items=[
+        ('CREATE', 'Create Plane', ''), ('ADD', 'Add to plane', ''),
+        ('UNLINK', 'Unlink from plane', ''), ('SELECT', 'Select plane lines', ''),
+        ('EDIT', 'Edit plane reference', '')])
+    mode: EnumProperty(name='Type', items=_MODES, options={'SKIP_SAVE'})
+    axis: EnumProperty(name='Plane', items=[('ASK', 'Choose orientation', ''), *_AXES],
+                       options={'SKIP_SAVE'})
+    name: StringProperty(name='Name', options={'SKIP_SAVE', 'HIDDEN'})
+    floor: StringProperty(name='Floor', search=_floor_names, options={'SKIP_SAVE'})
+    base_line: IntProperty(name='Base line #', min=0, options={'SKIP_SAVE'},
+                           description='Line number; zero uses the active line')
+    tilt: FloatProperty(name='Signed tilt', subtype='ANGLE', min=-pi / 2, max=pi / 2,
+                        options={'SKIP_SAVE'})
+    point_a: StringProperty(name='Snap A', search=_snap_names, options={'SKIP_SAVE'})
+    point_b: StringProperty(name='Snap B', search=_snap_names, options={'SKIP_SAVE'})
+    point_c: StringProperty(name='Snap C', search=_snap_names, options={'SKIP_SAVE'})
+
+    def invoke(self, context, event):
+        from .operators import selected
+        if self.action not in {'CREATE', 'EDIT'}:
+            return self.execute(context)
+        p = context.scene.img2cube
+        ids = selected(p)
+        if self.action == 'EDIT':
+            s = _active(p)
+            self.mode, self.tilt = s.mode, s.tilt
+            self.base_line = s.base_index + 1
+            if s.parent_index >= 0:
+                self.floor = p.surfaces[s.parent_index].name
+        else:
+            self.axis = _suggest(p, ids)
+            if 0 <= p.active_surface < len(p.surfaces) and _floor(_active(p)):
+                self.floor = _active(p).name
+            else:
+                floors = _floor_names(self, context, '')
+                if len(floors) == 1:
+                    self.floor = floors[0]
+        if not self.base_line:
+            self.base_line = p.selected_segment + 1
+        return context.window_manager.invoke_props_dialog(
+            self, width=340, title='Edit plane' if self.action == 'EDIT' else 'Create Plane')
+
+    def draw(self, context):
+        from .operators import selected
+        p = context.scene.img2cube
+        col = self.layout.column(align=True)
+        if self.action == 'CREATE':
+            col.prop(self, 'mode')
+        if self.mode == 'STANDARD':
+            guess = _suggest(p, selected(p))
+            col.label(text=f'Suggested: {guess}' if guess != 'ASK' else 'Choose the real plane.')
+            col.prop(self, 'axis', text='')
+        elif self.mode == 'POINTS':
+            col.label(text='Use three resolved, noncollinear snaps.')
+            for field in _POINT_FIELDS:
+                col.prop(self, field)
+        else:
+            col.prop(self, 'base_line')
+            if self.mode == 'ROTATED':
+                col.prop(self, 'floor')
+                col.label(text='Put this edge on the floor and rise vertically.')
+            else:
+                col.prop(self, 'tilt')
+                col.label(text='Positive turns about the drawn start → end.')
+                col.label(text='Zero starts as close to horizontal as possible.')
+
+    def _define(self, p, ids):
+        editing = self.action == 'EDIT'
+        index = p.active_surface if editing else len(p.surfaces)
+        axis, base, parent = self.axis, -1, -1
+        points = ()
+        if self.mode == 'STANDARD':
+            if axis == 'ASK':
+                axis = _suggest(p, ids)
+            if axis == 'ASK':
+                if len(ids) < 2 or len({p.segments[i].axis for i in ids}) != 1:
+                    raise ValueError('Choose two directions on the same plane.')
+                # Keep the coplanarity declaration even before a third line
+                # or an explicit orientation determines which plane it is.
+                axis = 'AUTO'
+        else:
+            definitions = _definitions(p, index)
+            if self.mode == 'POINTS':
+                points = tuple(_snap_object(p, getattr(self, field)) for field in _POINT_FIELDS)
+            else:
+                base = self.base_line - 1 if self.base_line else p.selected_segment
+                if base not in ids or p.segments[base].disabled:
+                    raise ValueError('Use an enabled base line in this group.')
+                if self.mode == 'ROTATED':
+                    name = self.floor or (_active(p).name if p.active_surface >= 0 else '')
+                    floors = [i for i, s in enumerate(p.surfaces)
+                              if i < index and _floor(s) and s.name == name]
+                    if len(floors) != 1:
+                        raise ValueError('Choose an earlier XY floor with a unique name.')
+                    parent = floors[0]
+            # Check independent sources before creating any links. A floor
+            # relationship can also be declared in advance of calibration.
+            candidate = geo.LinePlane(
+                index, self.mode, '', ids, base, definitions[parent] if parent >= 0 else None,
+                self.tilt, tuple(_bound_point(p, definitions, obj) for obj in points))
+            if self.mode != 'ROTATED' or _ready(p):
+                candidate.resolve(_model(p))
+
+        if editing:
+            s = _active(p)
+            s.defined = False
+        else:
+            s = p.surfaces.add()
+            s.kind = 'LINES'
+            _link(s, ids)
+        s.mode = self.mode
+        if self.mode == 'STANDARD':
+            s.axis = axis
+        s.base_index, s.parent_index, s.tilt = base, parent, self.tilt
+        for field, obj in zip(_POINT_FIELDS, points):
+            setattr(s, field, obj)
+        if not editing:
+            s.name = self.name.strip() or _new_name(p, 'Plane')
+        s.defined = True
+        p.active_surface, p.show_planes = index, True
+
+    def execute(self, context):
+        from .operators import redraw, select, selected
+        p = context.scene.img2cube
+        try:
+            ids = selected(p)
+            if self.action != 'CREATE':
+                s = _active(p)
+                if s.kind != 'LINES':
+                    raise ValueError('Choose a plane made from lines.')
+                if self.action == 'SELECT':
+                    ids = tuple(m.index for m in s.members)
+                    if p.isolate and any(not p.segments[i].isolated for i in ids):
+                        p.isolate = False
+                    for i in ids:
+                        p.segments[i].hidden = False
+                    select(p, ids)
+                    redraw(context)
+                    return {'FINISHED'}
+                if self.action == 'EDIT':
+                    ids = tuple(m.index for m in s.members)
+            if not ids and not (self.action == 'CREATE' and self.mode == 'POINTS'):
+                raise ValueError('Select lines first.')
+            if self.action == 'CREATE' and self.mode == 'STANDARD' and self.axis == 'ASK':
+                if any(p.segments[i].disabled for i in ids):
+                    raise ValueError('Select enabled lines.')
+                existing = shared_plane(p, ids)
+                if existing is not None:
+                    p.active_surface, p.show_planes = existing, True
+                    redraw(context)
+                    return {'FINISHED'}
+            if self.action == 'ADD':
+                if p.plane_links:
+                    others = _parallel_group(p, p.active_surface) - {p.active_surface}
+                    if any(m.index in ids for i in others for m in p.surfaces[i].members):
+                        raise ValueError('Unlink the parallel planes before sharing an edge.')
+                _link(s, ids)
+            elif self.action == 'UNLINK':
+                _unlink(s, set(ids))
+            else:
+                self._define(p, ids)
+            _graph_changed(context.scene)
+            redraw(context)
+        except ValueError as exc:
+            self.report({'WARNING'}, str(exc))
+            return {'CANCELLED'}
+        return {'FINISHED'}
+
+
 class IMG2CUBE_OT_surface(Operator):
     """Create a plane or independent mesh, or edit the current surface definition"""
     bl_idname = 'img2cube.surface'
@@ -561,7 +1127,9 @@ class IMG2CUBE_OT_surface(Operator):
         scene = context.scene
         try:
             if self.action == 'REMOVE':
+                from .operators import redraw
                 _remove(scene)
+                redraw(context)
             elif self.action == 'CLEAR_MEASURE':
                 s = _active(scene.img2cube)
                 s.has_measure = False
@@ -581,10 +1149,20 @@ class IMG2CUBE_OT_surface(Operator):
 
 class IMG2CUBE_UL_surfaces(UIList):
     def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
-        layout.prop(item, 'name', text='', emboss=False,
-                    icon='MESH_PLANE' if item.valid else 'ERROR')
-        if not item.metric and item.valid:
-            layout.label(text='Relative')
+        current = _ready(data)
+        axis = plane_axis(data, item)
+        layout.prop(item, 'name', text='', emboss=False, icon='MESH_PLANE')
+        status = 'KEYTYPE_KEYFRAME_VEC'
+        if current and item.issue and axis != 'ASK':
+            status = 'ERROR'
+        elif current and item.valid:
+            status = 'KEYTYPE_BREAKDOWN_VEC'
+        if item.kind == 'LINES':
+            frame = axis if item.mode == 'STANDARD' else item.mode.title()
+            label = f'{"Auto" if frame == "ASK" else frame} · {len(item.members)}'
+        else:
+            label = ('Metric' if item.metric else 'Relative') if current and item.valid else ''
+        layout.label(text=label, icon=status)
 
 
 def _section(layout, options, attr, title):
@@ -595,8 +1173,14 @@ def _section(layout, options, attr, title):
     return box.column(align=True) if expanded else None
 
 
+def _axis_buttons(layout, obj):
+    row = layout.row(align=True)
+    for axis, _, _ in _AXES:
+        row.prop_enum(obj, 'axis', axis)
+
+
 def _anchor_fields(layout, obj):
-    layout.row().prop(obj, 'axis', expand=True)
+    _axis_buttons(layout, obj)
     layout.row().prop(obj, 'anchor', expand=True)
     if obj.anchor == 'SNAP':
         layout.prop(obj, 'snap')
@@ -635,6 +1219,57 @@ def _dimensions(layout, scene, s):
             _dimension(layout, scene, s, 'known_measure', s.measured, 'Span')
 
 
+def selection_panel(layout, context):
+    from .operators import selected
+    p = context.scene.img2cube
+    ids = set(selected(p))
+    if not ids:
+        return
+    groups = [s.name for s in p.surfaces if s.kind == 'LINES'
+              and any(m.index in ids for m in s.members)]
+    if groups:
+        layout.label(text='Planes: ' + ', '.join(groups))
+    col = layout.column(align=True)
+    col.operator_context = 'INVOKE_DEFAULT'
+    if 0 <= p.active_surface < len(p.surfaces):
+        s = p.surfaces[p.active_surface]
+        if s.kind == 'LINES':
+            members = {m.index for m in s.members}
+            if ids - members:
+                col.operator('img2cube.line_plane', text=f'Add to {s.name}', icon='ADD').action = 'ADD'
+            if ids & members:
+                col.operator('img2cube.line_plane', text=f'Unlink from {s.name}',
+                             icon='UNLINKED').action = 'UNLINK'
+
+
+def _group_panel(col, p, s):
+    row = col.row(align=True)
+    row.enabled = bool(s.members)
+    row.operator('img2cube.line_plane', text=f'Select lines ({len(s.members)})',
+                 icon='RESTRICT_SELECT_OFF').action = 'SELECT'
+    if s.mode == 'STANDARD':
+        if plane_axis(p, s) == 'ASK':
+            col.label(text='Linked · choose axis for depth', icon='INFO')
+        _axis_buttons(col, s)
+    elif s.mode == 'POINTS':
+        for field in _POINT_FIELDS:
+            col.prop(s, field)
+    else:
+        if s.mode == 'ROTATED':
+            floor = p.surfaces[s.parent_index].name if s.parent_index >= 0 else 'Choose floor'
+            col.label(text=f'Floor: {floor}')
+        else:
+            col.prop(s, 'tilt')
+        row = col.row()
+        row.operator_context = 'INVOKE_DEFAULT'
+        base = f'Base #{s.base_index + 1}' if s.base_index >= 0 else 'Choose base'
+        row.operator('img2cube.line_plane', text=base, icon='FILE_REFRESH').action = 'EDIT'
+    if len(s.members) == 1 and s.mode != 'POINTS':
+        col.prop(s, 'reach', text='Reach (0 = square)')
+    if _ready(p) and s.valid:
+        col.label(text='Depth resolved' if s.metric else 'Relative depth · set a line length')
+
+
 def panel(layout, context):
     scene = context.scene
     p = scene.img2cube
@@ -642,8 +1277,15 @@ def panel(layout, context):
     row = layout.row(align=True)
     row.prop(p, 'show_planes', text='Show planes')
     row.prop(options, 'show_grid')
-    new = _section(layout, options, 'show_new', 'New plane')
+    if not p.surfaces:
+        layout.label(text='Same Plane: pick two edges.', icon='INFO')
+    new = _section(layout, options, 'show_new', 'More plane tools') if _ready(p) else None
     if new is not None:
+        if sum(snap.valid for snap in p.snaps) >= 3:
+            row = new.row()
+            row.operator_context = 'INVOKE_DEFAULT'
+            op = row.operator('img2cube.line_plane', text='Plane from three snaps')
+            op.action, op.mode = 'CREATE', 'POINTS'
         _anchor_fields(new, options)
         new.prop(options, 'auto_axis')
         row = new.row(align=True)
@@ -655,16 +1297,18 @@ def panel(layout, context):
         new.operator('img2cube.surface', text=f'Add {options.axis} sized plane').action = 'PATCH'
     if not p.surfaces:
         return
-    layout.template_list('IMG2CUBE_UL_surfaces', '', p, 'surfaces', p, 'active_surface',
-                         rows=min(4, len(p.surfaces)))
+    row = layout.row()
+    row.template_list('IMG2CUBE_UL_surfaces', '', p, 'surfaces', p, 'active_surface',
+                      rows=min(4, len(p.surfaces)))
     if not 0 <= p.active_surface < len(p.surfaces):
         return
     s = p.surfaces[p.active_surface]
-    row = layout.row(align=True)
-    row.prop(s, 'name', text='')
-    row.operator('img2cube.surface', text='', icon='TRASH').action = 'REMOVE'
+    row.column().operator('img2cube.surface', text='', icon='TRASH').action = 'REMOVE'
     col = layout.column(align=True)
-    if s.kind in {'PATCH', 'QUAD'}:
+    _parallel_panel(col, p)
+    if s.kind == 'LINES':
+        _group_panel(col, p, s)
+    elif s.kind in {'PATCH', 'QUAD'}:
         _anchor_fields(col, s)
         if s.kind == 'PATCH':
             row = col.row(align=True)
@@ -678,7 +1322,11 @@ def panel(layout, context):
         else:
             col.prop(s, 'edge')
             col.prop(s, 'extent')
-    if s.issue:
+    if not _ready(p):
+        return
+    if s.needs_depth:
+        col.label(text='For 3D: link or set Length', icon='INFO')
+    elif s.issue and plane_axis(p, s) != 'ASK':
         col.label(text=s.issue, icon='ERROR')
     if not s.valid:
         if s.known_ab or s.known_ad or s.known_measure:
@@ -695,11 +1343,24 @@ def panel(layout, context):
     row.operator('img2cube.pick_tool', text='Extend 90°').mode = 'EXTEND'
     row = col.row(align=True)
     row.prop(options, 'separation', text='Offset')
-    row.operator('img2cube.surface', text='Add parallel').action = 'PARALLEL'
-    col.operator('img2cube.pick_tool', text='Snap on full plane', icon='SNAP_FACE').mode = 'PLANE_SNAP'
+    row.operator('img2cube.surface', text='Offset copy').action = 'PARALLEL'
     dimensions = _section(layout, options, 'show_dimensions', 'Plane measurements')
     if dimensions is not None:
         _dimensions(dimensions, scene, s)
+
+
+def create_panel(layout, context):
+    p = context.scene.img2cube
+    if not _ready(p) or not 0 <= p.active_surface < len(p.surfaces):
+        return
+    s = p.surfaces[p.active_surface]
+    layout.label(text=s.name, icon='MESH_PLANE')
+    if not s.valid:
+        if not s.needs_depth:
+            layout.label(text='Resolve this plane first.', icon='INFO')
+        return
+    options = p.surface_options
+    layout.operator('img2cube.pick_tool', text='Snap on full plane', icon='SNAP_FACE').mode = 'PLANE_SNAP'
     mesh = _section(layout, options, 'show_mesh', 'Generate mesh')
     if mesh is not None:
         mesh.prop(options, 'output')
@@ -739,7 +1400,7 @@ def _draw_grids():
     from gpu_extras.batch import batch_for_shader
     context = bpy.context
     p = context.scene.img2cube
-    if (not p.origin_set or not p.solved or not p.show_planes or not p.surface_options.show_grid
+    if (not _ready(p) or not p.show_planes or not p.surface_options.show_grid
             or not p.surfaces or not context.space_data.overlay.show_overlays
             or context.region_data.view_perspective == 'CAMERA'):
         return
@@ -759,7 +1420,9 @@ def _draw_grids():
         gpu.state.blend_set(blend)
 
 
-_CLASSES = Surface, SurfaceOptions, IMG2CUBE_UL_surfaces, IMG2CUBE_OT_surface
+_CLASSES = (LineMember, PlaneLink, Surface, SurfaceOptions, IMG2CUBE_UL_surfaces,
+            IMG2CUBE_OT_surface, IMG2CUBE_OT_line_plane, IMG2CUBE_OT_parallel_planes,
+            IMG2CUBE_MT_parallel_planes)
 _handle = None
 
 
@@ -777,6 +1440,7 @@ def unregister():
         bpy.types.SpaceView3D.draw_handler_remove(_handle, 'WINDOW')
         _handle = None
     _grid_lines.cache_clear()
+    _outline.cache_clear()
     _fit.cache_clear()
     for cls in reversed(_CLASSES):
         bpy.utils.unregister_class(cls)
